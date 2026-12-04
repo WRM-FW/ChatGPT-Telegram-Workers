@@ -3,11 +3,12 @@ import { normalizeConfig } from '@chatgpt-telegram-workers/config';
 import {
     chatWithForcedWebSearch,
     chatWithWebSearchTool,
+    formatSourcesNote,
     FORCED_SEARCH_TOOL_CALL_ID,
     WEB_SEARCH_FAILED_NOTE,
     WEB_SEARCH_LIMIT_NOTE,
 } from './providers';
-import { formatTavilyResults, parseWebSearchQuery, searchTavily } from './web-search';
+import { extractTavilySources, formatTavilyResults, parseWebSearchQuery, searchTavily } from './web-search';
 
 const settings = normalizeConfig({}).settings;
 const baseOptions: CompletionOptions = {
@@ -121,7 +122,8 @@ describe('chatWithWebSearchTool', () => {
         });
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
 
-        expect(text).toBe('今天晴天,气温 2 到 15 度。');
+        // 文末由代码附信息源清单(注记行 + 「标题：URL」一行)
+        expect(text).toBe('今天晴天,气温 2 到 15 度。\n\n（本回答使用了联网搜索）\n天气：https://example.com');
         expect(client.completeCalls).toHaveLength(2);
         // 首轮带 tools,次轮不再带
         expect(client.completeCalls[0].tools?.map(t => t.name)).toEqual(['web_search']);
@@ -257,7 +259,8 @@ describe('chatWithForcedWebSearch', () => {
         const client = fakeClient({ complete: async () => ({ text: '鹤壁今天晴天,适合出门。' }) });
         const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, 'tvly-key', '鹤壁今天天气');
 
-        expect(text).toBe('鹤壁今天晴天,适合出门。');
+        // 文末由代码附信息源清单(注记行 + 「标题：URL」一行)
+        expect(text).toBe('鹤壁今天晴天,适合出门。\n\n（本回答使用了联网搜索）\n天气：https://example.com/w');
         // 恰好一次 Tavily 搜索,query 即指定问题
         expect(fetchMock).toHaveBeenCalledTimes(1);
         const [url, init] = fetchMock.mock.calls[0];
@@ -310,5 +313,317 @@ describe('chatWithForcedWebSearch', () => {
         // 降级请求是原始消息,不带工具交换、也不带 tools
         expect(client.completeCalls[0].messages).toEqual(baseOptions.messages);
         expect(client.completeCalls[0].tools).toBeUndefined();
+    });
+});
+
+// 实测变体二(双竖线带空格)与变体三(单竖线/斜杠带空格)的 DSML 文本,
+// 模型在不带 tools 的补全轮次里追加搜索时以这种形态喊出
+const dsmlSpacedDoublePipe = (query: string) =>
+    [
+        '< | | DSML | | calls>',
+        '< | | DSML | | invoke name="web_search">',
+        `< | | DSML | | parameter name="query" string="true">${query}</ | | DSML | | parameter>`,
+        '</ | | DSML | | invoke>',
+        '</ | | DSML | | calls>',
+    ].join('\n');
+
+const dsmlSpacedSlash = (query: string) =>
+    [
+        '< | DSML | calls>',
+        '< | DSML | invoke name="websearch">',
+        `< / DSML / parameter name="query" string="true">${query}</ / DSML / parameter>`,
+        '</ | DSML | invoke>',
+        '</ | DSML | calls>',
+    ].join('\n');
+
+/** 按 query 路由的 Tavily 桩:map 里没有的 query 抛错 */
+function tavilyByQuery(map: Record<string, any>) {
+    return vi.fn().mockImplementation(async (_url: string, init: any) => {
+        const { query } = JSON.parse(init.body);
+        if (!(query in map)) {
+            throw new Error(`unexpected query: ${query}`);
+        }
+        return tavilyResponse(map[query]);
+    });
+}
+
+describe('formatSourcesNote / extractTavilySources', () => {
+    it('dedupes by URL, keeps injection order, and omits the title when missing', () => {
+        const note = formatSourcesNote([
+            { title: '甲', url: 'https://a.example' },
+            { title: '乙', url: 'https://b.example' },
+            { title: '甲二', url: 'https://a.example' },
+            { title: '', url: 'https://c.example' },
+            { title: '无链接', url: '' },
+        ]);
+        expect(note).toBe('（本回答使用了联网搜索）\n甲：https://a.example\n乙：https://b.example\nhttps://c.example');
+        expect(formatSourcesNote([])).toBe('');
+    });
+
+    it('extracts title/url pairs in order and skips entries without a URL', () => {
+        expect(
+            extractTavilySources({
+                results: [
+                    { title: '标题', url: 'https://x.example' },
+                    { title: '无链接' },
+                    { url: 'https://y.example' },
+                ],
+            }),
+        ).toEqual([
+            { title: '标题', url: 'https://x.example' },
+            { title: '', url: 'https://y.example' },
+        ]);
+    });
+});
+
+describe('DSML follow-up searches in no-tools rounds', () => {
+    it('executes a DSML call leaked into the streamed final round and appends combined sources', async () => {
+        const fetchMock = tavilyByQuery({
+            北京天气: {
+                answer: '北京晴。',
+                results: [{ title: '北京天气网', url: 'https://example.com/bj', content: '晴' }],
+            },
+            上海天气: {
+                answer: '上海雨。',
+                results: [{ title: '上海天气网', url: 'https://example.com/sh', content: '雨' }],
+            },
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        let streamCount = 0;
+        const client = fakeClient({
+            complete: async () => toolCallResult,
+            stream: async function* () {
+                streamCount++;
+                if (streamCount === 1) {
+                    // 第一轮流式最终回答:正文 + 变体二 DSML 追加搜索(分片到达)
+                    yield '我再帮你确认一下上海的天气情况，稍等一下。';
+                    yield '< | | DSML | | calls>\n< | | DSML | | invoke name="web_search">\n';
+                    yield '< | | DSML | | parameter name="query" string="true">上海天气</ | | DSML | | parameter>\n</ | | DSML | | invoke>\n</ | | DSML | | calls>';
+                } else {
+                    yield '两地天气已确认。';
+                }
+            },
+        });
+        const emitted: string[] = [];
+        const text = await chatWithWebSearchTool(
+            client,
+            baseOptions,
+            async (t: string) => {
+                emitted.push(t);
+            },
+            settings,
+            'tvly-key',
+        );
+
+        // 首轮结构化搜索 1 次 + DSML 追加搜索 1 次
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(client.streamCalls).toHaveLength(2);
+        // 追加轮消息末尾是 assistant(tool_calls) + tool(上海结果)
+        const followMessages = client.streamCalls[1].messages;
+        expect(followMessages.at(-2)?.role).toBe('assistant');
+        expect(followMessages.at(-2)?.toolCalls?.[0].name).toBe('web_search');
+        expect(followMessages.at(-1)?.role).toBe('tool');
+        expect(followMessages.at(-1)?.content).toContain('上海雨。');
+        // 最终文本无 DSML 残留,文末清单含两次搜索的信息源(按注入顺序)
+        expect(text).toBe(
+            '两地天气已确认。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n上海天气网：https://example.com/sh',
+        );
+        expect(text).not.toContain('DSML');
+        // 流式中途编辑从未把 DSML 推给用户
+        expect(emitted.length).toBeGreaterThan(0);
+        for (const chunk of emitted) {
+            expect(chunk).not.toContain('DSML');
+        }
+    });
+
+    it('executes a DSML follow-up after a forced search and dedupes sources across both searches', async () => {
+        const fetchMock = tavilyByQuery({
+            'GLM5.4介绍': {
+                answer: '智谱发布。',
+                results: [
+                    { title: '智谱官网', url: 'https://example.com/zhipu', content: '发布' },
+                    { title: '发布报道', url: 'https://example.com/news', content: '报道' },
+                ],
+            },
+            'GPT-6.2 Sol 发布': {
+                answer: '已发布。',
+                results: [
+                    { title: '发布报道', url: 'https://example.com/news', content: '重复来源' },
+                    { title: '', url: 'https://example.com/oa', content: '无标题来源' },
+                ],
+            },
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        let streamCount = 0;
+        const client = fakeClient({
+            complete: async () => {
+                throw new Error('complete not expected in stream mode');
+            },
+            stream: async function* () {
+                streamCount++;
+                if (streamCount === 1) {
+                    yield dsmlSpacedSlash('GPT-6.2 Sol 发布');
+                } else {
+                    yield '介绍与对比如下。';
+                }
+            },
+        });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            async () => {},
+            settings,
+            'tvly-key',
+            'GLM5.4介绍',
+        );
+
+        // 强制搜索 1 次 + DSML 追加 1 次(合并计数,未超上限 3)
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(client.streamCalls).toHaveLength(2);
+        // 重复 URL 只出现一次,无标题来源只写 URL
+        expect(text).toBe(
+            '介绍与对比如下。\n\n（本回答使用了联网搜索）\n智谱官网：https://example.com/zhipu\n发布报道：https://example.com/news\nhttps://example.com/oa',
+        );
+        expect(text).not.toContain('DSML');
+    });
+
+    it('answers excess DSML calls with the limit note once the per-turn budget is spent', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(tavilyResponse({ answer: 'A', results: [] }));
+        vi.stubGlobal('fetch', fetchMock);
+        const threeCallResult: CompletionResult = {
+            text: '',
+            stopReason: 'tool_calls',
+            toolCalls: [1, 2, 3].map(i => ({
+                id: `call_${i}`,
+                name: 'web_search',
+                arguments: `{"query":"q${i}"}`,
+            })),
+        };
+        let streamCount = 0;
+        const client = fakeClient({
+            complete: async () => threeCallResult,
+            stream: async function* () {
+                streamCount++;
+                if (streamCount === 1) {
+                    yield dsmlSpacedDoublePipe('q4');
+                } else {
+                    yield '汇总完成。';
+                }
+            },
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+
+        // 首轮已用满 3 次,追加调用不再真正执行 Tavily,但仍补一轮让模型写出回答
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(client.streamCalls).toHaveLength(2);
+        expect(client.streamCalls[1].messages.at(-1)?.content).toBe(WEB_SEARCH_LIMIT_NOTE);
+        expect(text).toBe('汇总完成。');
+        expect(text).not.toContain('DSML');
+    });
+
+    it('executes a DSML follow-up in a non-streamed final round as well', async () => {
+        const fetchMock = tavilyByQuery({
+            北京天气: {
+                answer: '北京晴。',
+                results: [{ title: '北京天气网', url: 'https://example.com/bj', content: '晴' }],
+            },
+            上海天气: {
+                answer: '上海雨。',
+                results: [{ title: '上海天气网', url: 'https://example.com/sh', content: '雨' }],
+            },
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const client = fakeClient({
+            complete: async (_options, call) => {
+                if (call === 1) {
+                    return toolCallResult;
+                }
+                if (call === 2) {
+                    // 非流式最终轮:解析层已把 DSML 提取为 toolCalls、text 已清理
+                    return {
+                        text: '',
+                        stopReason: 'tool_calls',
+                        toolCalls: [{ id: 'call_dsml_0', name: 'web_search', arguments: '{"query":"上海天气"}' }],
+                    };
+                }
+                return { text: '两地都确认了。' };
+            },
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(client.completeCalls).toHaveLength(3);
+        expect(text).toBe(
+            '两地都确认了。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n上海天气网：https://example.com/sh',
+        );
+    });
+
+    it('keeps the sources note and drops the failure note when only the DSML follow-up fails', async () => {
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValueOnce(
+                tavilyResponse({
+                    answer: '鹤壁晴。',
+                    results: [{ title: '鹤壁天气', url: 'https://example.com/hb', content: '晴' }],
+                }),
+            )
+            .mockRejectedValue(new Error('network down'));
+        vi.stubGlobal('fetch', fetchMock);
+        let streamCount = 0;
+        const client = fakeClient({
+            complete: async () => {
+                throw new Error('complete not expected in stream mode');
+            },
+            stream: async function* () {
+                streamCount++;
+                if (streamCount === 1) {
+                    yield dsmlSpacedSlash('鹤壁明天天气');
+                } else {
+                    yield '已尽力回答。';
+                }
+            },
+        });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            async () => {},
+            settings,
+            'tvly-key',
+            '鹤壁今天天气',
+        );
+
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(text).toBe('已尽力回答。\n\n（本回答使用了联网搜索）\n鹤壁天气：https://example.com/hb');
+        expect(text).not.toContain('联网搜索失败');
+        expect(text).not.toContain('DSML');
+    });
+
+    it('strips a DSML block from a plain streamed answer when the model never called the tool', async () => {
+        const fetchMock = tavilyByQuery({
+            北京天气: {
+                answer: '北京晴。',
+                results: [{ title: '北京天气网', url: 'https://example.com/bj', content: '晴' }],
+            },
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        let streamCount = 0;
+        const client = fakeClient({
+            complete: async () => ({ text: '非流式版本' }),
+            stream: async function* () {
+                streamCount++;
+                if (streamCount === 1) {
+                    yield dsmlSpacedDoublePipe('北京天气');
+                } else {
+                    yield '北京今天晴。';
+                }
+            },
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+
+        // 没走结构化调用、流式回答里喊出 DSML:被检出并真正执行,而不是只清除
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(client.streamCalls).toHaveLength(2);
+        expect(text).toBe('北京今天晴。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj');
+        expect(text).not.toContain('DSML');
     });
 });

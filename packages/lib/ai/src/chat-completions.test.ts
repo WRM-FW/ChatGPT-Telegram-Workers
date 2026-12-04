@@ -2,8 +2,11 @@ import type { CompletionOptions } from './types';
 import {
     buildChatCompletionsBody,
     ChatCompletionsClient,
+    dsmlStreamCutIndex,
+    normalizeDSMLMarkup,
     parseChatCompletionsResponse,
     parseChatCompletionsSSE,
+    parseDSMLToolCalls,
 } from './chat-completions';
 import { collectStream, imageResponse, jsonResponse, sseEvent, sseResponse } from './testing';
 
@@ -262,6 +265,68 @@ describe('parseChatCompletionsResponse', () => {
             expect(result.text).not.toContain('未闭合');
         });
 
+        // 实测变体二(2026-12-04 /search 强制搜索第二步):双竖线、竖线与 DSML 间带空格
+        const dsmlSpacedDoublePipe = [
+            '< | | DSML | | calls>',
+            '< | | DSML | | invoke name="web_search">',
+            '< | | DSML | | parameter name="query" string="true">GPT-6.2 Sol vs Gemini 4 Neon benchmarks pricing context window</ | | DSML | | parameter>',
+            '</ | | DSML | | invoke>',
+            '</ | | DSML | | calls>',
+        ].join('\n');
+
+        // 实测变体三(2026-12-04 普通聊天):单竖线带空格,参数标签与闭合斜杠两侧也带空格,同块两个 invoke
+        const dsmlSpacedSlash = [
+            '< | DSML | calls>',
+            '< | DSML | invoke name="websearch">',
+            '< / DSML / parameter name="query" string="true">GPT-6.2 Sol OpenAI 发布 上下文 价格 Artificial Analysis</ / DSML / parameter>',
+            '</ | DSML | invoke>',
+            '< | DSML | invoke name="websearch">',
+            '< / DSML / parameter name="query" string="true">GLM-5.4 发布 价格</ / DSML / parameter>',
+            '</ | DSML | invoke>',
+            '</ | DSML | calls>',
+        ].join('\n');
+
+        it('extracts calls from the spaced double-pipe variant and strips the markup', () => {
+            const result = parseContent(dsmlSpacedDoublePipe);
+            expect(result.text).toBe('');
+            expect(result.text).not.toContain('DSML');
+            expect(result.toolCalls).toHaveLength(1);
+            expect(result.toolCalls?.[0].name).toBe('web_search');
+            expect(JSON.parse(result.toolCalls?.[0].arguments ?? '{}')).toEqual({
+                query: 'GPT-6.2 Sol vs Gemini 4 Neon benchmarks pricing context window',
+            });
+        });
+
+        it('extracts every invoke from the spaced slash variant and strips the markup', () => {
+            const result = parseContent(dsmlSpacedSlash);
+            expect(result.text).toBe('');
+            expect(result.text).not.toContain('DSML');
+            expect(result.toolCalls).toHaveLength(2);
+            expect(result.toolCalls?.map(call => JSON.parse(call.arguments).query)).toEqual([
+                'GPT-6.2 Sol OpenAI 发布 上下文 价格 Artificial Analysis',
+                'GLM-5.4 发布 价格',
+            ]);
+        });
+
+        it('keeps prose and non-DSML tags untouched while normalizing DSML tags', () => {
+            const prose = '先看 <b class="a b">重点</b> 部分。';
+            const result = parseContent(`${prose}\n${dsmlSpacedSlash}`);
+            expect(result.text).toBe(prose);
+            expect(normalizeDSMLMarkup(prose)).toBe(prose);
+            // 参数正文(query)里的空格不被规范化吞掉
+            const parsed = parseDSMLToolCalls(dsmlSpacedDoublePipe);
+            expect(JSON.parse(parsed.toolCalls[0].arguments).query).toContain('Sol vs Gemini');
+        });
+
+        it('never leaks a damaged spaced DSML variant', () => {
+            const result = parseContent(
+                '好的，我来搜索。< | DSML | calls>< | DSML | invoke name="websearch">< | DSML | parameter name="query" string="true">未闭合的参数',
+            );
+            expect(result.toolCalls).toBeUndefined();
+            expect(result.text).toBe('好的，我来搜索。');
+            expect(result.text).not.toContain('DSML');
+        });
+
         it('prefers structured tool_calls and still strips DSML from the text', () => {
             const result = parseChatCompletionsResponse({
                 choices: [
@@ -286,6 +351,25 @@ describe('parseChatCompletionsResponse', () => {
                 { id: 'call_9', name: 'web_search', arguments: '{"query":"structured"}' },
             ]);
         });
+    });
+});
+
+describe('dsmlStreamCutIndex', () => {
+    it('points at the first complete DSML marker of every whitespace variant', () => {
+        expect(dsmlStreamCutIndex('正文<｜DSML｜calls>')).toBe(2);
+        expect(dsmlStreamCutIndex('正文< | | DSML | | calls>')).toBe(2);
+        expect(dsmlStreamCutIndex('正文< | DSML | calls>')).toBe(2);
+        expect(dsmlStreamCutIndex('正文</ | DSML | invoke>')).toBe(2);
+    });
+
+    it('points at a partial marker prefix at the end of the accumulated text', () => {
+        expect(dsmlStreamCutIndex('正文< |')).toBe(2);
+        expect(dsmlStreamCutIndex('正文< | DS')).toBe(2);
+    });
+
+    it('returns -1 when no DSML marker is present', () => {
+        expect(dsmlStreamCutIndex('普通正文,没有标记')).toBe(-1);
+        expect(dsmlStreamCutIndex('a < b 的比较')).toBe(-1);
     });
 });
 

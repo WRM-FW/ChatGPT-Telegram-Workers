@@ -114,33 +114,70 @@ export function normalizeToolName(name: string): string {
 //   <｜DSML｜calls><｜DSML｜invoke name="websearch">
 //     <｜DSML｜parameter name="query" string="true">…</｜DSML｜parameter>
 //   </｜DSML｜invoke></｜DSML｜calls>
+// 实测同一模型输出的标记内空白位置随机:全角无空格、双竖线带空格
+// (< | | DSML | | …)、单竖线带空格、闭合斜杠两侧带空格(< / DSML / …)
+// 都出现过,逐个枚举变体的正则必然会漏。因此采用系统性解法:先把含 DSML
+// 的尖括号标签整体去掉内部空白(规范化),再用分隔符容忍的严格模式提取
+// 与清除。参数正文(query 文本)在标签之外,不受规范化影响。
 // 结构化 tool_calls 缺失时从文本里兜底提取;无论提取成功与否,DSML 标记
 // 都必须从 text 里清除,绝不外泄给用户。
 
-/** DSML 标记里的竖线可能是全角 ｜ 或半角 | */
-const DSML_PIPE = '[｜|]';
+/** DSML 标记的分隔符:全角/半角竖线与斜杠,规范化后可有可无、个数不限 */
+const DSML_SEP = '[｜|/]';
 const dsmlCallsBlockRe = new RegExp(
-    `<${DSML_PIPE}DSML${DSML_PIPE}calls>([\\s\\S]*?)<\\/${DSML_PIPE}DSML${DSML_PIPE}calls>`,
+    `<${DSML_SEP}*DSML${DSML_SEP}*calls>([\\s\\S]*?)<${DSML_SEP}*DSML${DSML_SEP}*calls>`,
     'g',
 );
 const dsmlInvokeRe = new RegExp(
-    `<${DSML_PIPE}DSML${DSML_PIPE}invoke\\s+name=["']([^"']*)["']>([\\s\\S]*?)<\\/${DSML_PIPE}DSML${DSML_PIPE}invoke>`,
+    `<${DSML_SEP}*DSML${DSML_SEP}*invokename=["']([^"']*)["']>([\\s\\S]*?)<${DSML_SEP}*DSML${DSML_SEP}*invoke>`,
     'g',
 );
 const dsmlParameterRe = new RegExp(
-    `<${DSML_PIPE}DSML${DSML_PIPE}parameter\\s+name=["']([^"']*)["'][^>]*>([\\s\\S]*?)<\\/${DSML_PIPE}DSML${DSML_PIPE}parameter>`,
+    `<${DSML_SEP}*DSML${DSML_SEP}*parametername=["']([^"']*)["'][^>]*>([\\s\\S]*?)<${DSML_SEP}*DSML${DSML_SEP}*parameter>`,
     'g',
 );
-const dsmlMarkerRe = new RegExp(`<\\/?${DSML_PIPE}DSML${DSML_PIPE}`);
+/** 规范化后残留 DSML 标记的检测(用于截断损坏/未闭合的标记) */
+const dsmlMarkerRe = new RegExp(`<${DSML_SEP}*DSML`);
+/** 规范化前(原始文本)的模糊检测:< 之后只隔着空白/竖线/斜杠就出现 DSML */
+const dsmlFuzzyMarkerRe = /<\s*\/?[\s｜|/]*DSML/;
+/** 流式未完结的疑似 DSML 标记前缀(位于文本末尾、尚未写完 DSML 字样) */
+const dsmlPartialMarkerRe = /<\s*\/?[\s｜|/]*(?:D(?:S(?:M(?:L)?)?)?)?$/;
+
+const angleTagRe = /<[^<>]*>/g;
 
 /**
- * 从文本中提取 DSML 工具调用并清除全部 DSML 标记。
+ * 规范化:把内部含 DSML 的尖括号标签整体去掉空白,使随机空白变体收敛为
+ * 同一种形态;不含 DSML 的标签与标签外正文(包括参数里的 query 文本)原样保留。
+ */
+export function normalizeDSMLMarkup(content: string): string {
+    return content.replace(angleTagRe, tag => {
+        const squashed = tag.replace(/\s+/g, '');
+        return squashed.includes('DSML') ? squashed : tag;
+    });
+}
+
+/**
+ * 流式展示的截断点:返回累计文本中第一个完整 DSML 标记的下标;没有完整标记时,
+ * 若文本以疑似未写完的 DSML 标记前缀结尾,返回该前缀的下标;都没有返回 -1。
+ * 仅用于流式中途编辑的展示抑制,最终文本以 parseDSMLToolCalls 的清理结果为准。
+ */
+export function dsmlStreamCutIndex(content: string): number {
+    const full = content.search(dsmlFuzzyMarkerRe);
+    if (full >= 0) {
+        return full;
+    }
+    return content.search(dsmlPartialMarkerRe);
+}
+
+/**
+ * 从文本中提取 DSML 工具调用并清除全部 DSML 标记(先规范化再严格匹配)。
  * 完整 calls 块整体摘除;损坏/未闭合的 DSML(仍残留标记)从第一个残留标记处
  * 截断——标记之后是机器语法与参数原文,不是给用户看的正文。
  */
 export function parseDSMLToolCalls(content: string): { toolCalls: ToolCall[]; text: string } {
+    const normalized = normalizeDSMLMarkup(content);
     const toolCalls: ToolCall[] = [];
-    for (const block of content.matchAll(dsmlCallsBlockRe)) {
+    for (const block of normalized.matchAll(dsmlCallsBlockRe)) {
         for (const invoke of block[1].matchAll(dsmlInvokeRe)) {
             const name = normalizeToolName(invoke[1]);
             if (!name) {
@@ -153,7 +190,7 @@ export function parseDSMLToolCalls(content: string): { toolCalls: ToolCall[]; te
             toolCalls.push({ id: `call_dsml_${toolCalls.length}`, name, arguments: JSON.stringify(args) });
         }
     }
-    let text = content.replace(dsmlCallsBlockRe, '');
+    let text = normalized.replace(dsmlCallsBlockRe, '');
     const markerIndex = text.search(dsmlMarkerRe);
     if (markerIndex >= 0) {
         text = text.slice(0, markerIndex);
@@ -181,8 +218,8 @@ export function parseChatCompletionsResponse(data: any): CompletionResult {
         : [];
     let text = contentToText(choice.message?.content);
     // DSML 兜底:文本含 DSML 标记时一律清除;结构化 tool_calls 缺失时才从 DSML 提取,
-    // 两者都有时以结构化为准,避免重复调用。
-    if (dsmlMarkerRe.test(text)) {
+    // 两者都有时以结构化为准,避免重复调用。检测用模糊模式(标记内空白位置随机)。
+    if (dsmlFuzzyMarkerRe.test(text)) {
         const dsml = parseDSMLToolCalls(text);
         text = dsml.text;
         if (!toolCalls.length) {

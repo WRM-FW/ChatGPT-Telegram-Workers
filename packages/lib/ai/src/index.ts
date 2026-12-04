@@ -5,7 +5,7 @@ import { ResponsesClient } from './responses';
 import { WorkersAIClient } from './workers-ai';
 
 export { AnthropicMessagesClient } from './anthropic-messages';
-export { ChatCompletionsClient } from './chat-completions';
+export { ChatCompletionsClient, dsmlStreamCutIndex, normalizeDSMLMarkup, parseDSMLToolCalls } from './chat-completions';
 export { ResponsesClient } from './responses';
 export {
     generateWorkersImage,

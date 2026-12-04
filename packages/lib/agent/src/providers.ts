@@ -1,19 +1,29 @@
 import type { ClientConfig, CompletionOptions, LLMClient, Message, ToolCall } from '@chatgpt-telegram-workers/ai';
 import type { AppSettings, ChatProviderConfig, ImageProviderConfig } from '@chatgpt-telegram-workers/config';
 import type { ChatAgent, ImageAgent, StreamHandler } from './types';
-import { createClient, createImageClient, findChatProtocol } from '@chatgpt-telegram-workers/ai';
+import {
+    createClient,
+    createImageClient,
+    dsmlStreamCutIndex,
+    findChatProtocol,
+    parseDSMLToolCalls,
+} from '@chatgpt-telegram-workers/ai';
 import { ENV } from '@chatgpt-telegram-workers/config';
 import { consumeTextStream } from './stream';
 import {
     MAX_WEB_SEARCH_CALLS_PER_ROUND,
     parseWebSearchQuery,
-    searchTavily,
+    searchTavilyWithSources,
     WEB_SEARCH_TOOL,
     WEB_SEARCH_TOOL_NAME,
+    type WebSearchSource,
 } from './web-search';
 
 /** 联网搜索失败降级时追加到回答末尾的注记 */
 export const WEB_SEARCH_FAILED_NOTE = '\n\n（联网搜索失败，本次回答未使用搜索结果）';
+
+/** 文末信息源清单的首行注记(由代码确定性追加,不靠模型自写) */
+export const WEB_SEARCH_USED_NOTE = '（本回答使用了联网搜索）';
 
 /** 超出同一轮搜索上限的调用所回复的 tool 结果(不真正执行搜索) */
 export const WEB_SEARCH_LIMIT_NOTE = `Search skipped: at most ${MAX_WEB_SEARCH_CALLS_PER_ROUND} web searches are allowed per turn, so this query was not executed.`;
@@ -22,13 +32,162 @@ export const WEB_SEARCH_LIMIT_NOTE = `Search skipped: at most ${MAX_WEB_SEARCH_C
 const WEB_SEARCH_CALL_FAILED_RESULT = 'Search failed for this query.';
 
 /**
+ * 本轮搜索会话:跨阶段(工具首轮 / DSML 追加轮 / 强制搜索)共享计数与信息源。
+ * 计数口径:MAX_WEB_SEARCH_CALLS_PER_ROUND 是「整轮对话实际执行 Tavily 的总次数」
+ * 上限,所有阶段合并计数(强制搜索本身占 1 次);信息源按注入顺序收集,
+ * 收尾时按 URL 去重后附到回答末尾。
+ */
+interface SearchSession {
+    executed: number;
+    failed: number;
+    sources: WebSearchSource[];
+}
+
+function createSearchSession(): SearchSession {
+    return { executed: 0, failed: 0, sources: [] };
+}
+
+/** 把本轮信息源格式化为文末清单:注记行 + 每条一行「标题：URL」(无标题只写 URL),按 URL 去重保序 */
+export function formatSourcesNote(sources: WebSearchSource[]): string {
+    const seen = new Set<string>();
+    const lines: string[] = [];
+    for (const source of sources) {
+        if (!source.url || seen.has(source.url)) {
+            continue;
+        }
+        seen.add(source.url);
+        lines.push(source.title ? `${source.title}：${source.url}` : source.url);
+    }
+    if (!lines.length) {
+        return '';
+    }
+    return `${WEB_SEARCH_USED_NOTE}\n${lines.join('\n')}`;
+}
+
+/**
+ * 收尾:本轮有可用信息源 → 附信息源清单;实际搜索全部失败 → 附失败注记;
+ * 其余情况(没搜过/只有上限跳过)原样返回。
+ */
+function finalizeAnswer(text: string, session: SearchSession): string {
+    const note = formatSourcesNote(session.sources);
+    if (note) {
+        const body = text.trimEnd();
+        return body ? `${body}\n\n${note}` : note;
+    }
+    if (session.executed > 0 && session.failed === session.executed) {
+        return text + WEB_SEARCH_FAILED_NOTE;
+    }
+    return text;
+}
+
+/** 逐个执行 web_search 调用并收集信息源;超出整轮上限的调用回上限提示,不真正搜索 */
+async function executeSearchCalls(
+    session: SearchSession,
+    calls: ToolCall[],
+    tavilyApiKey: string,
+    signal?: AbortSignal,
+): Promise<string[]> {
+    const contents: string[] = [];
+    for (const call of calls) {
+        if (session.executed >= MAX_WEB_SEARCH_CALLS_PER_ROUND) {
+            contents.push(WEB_SEARCH_LIMIT_NOTE);
+            continue;
+        }
+        session.executed++;
+        try {
+            const query = parseWebSearchQuery(call);
+            if (!query) {
+                throw new Error('web_search called without a query');
+            }
+            const result = await searchTavilyWithSources(query, tavilyApiKey, fetch, signal);
+            session.sources.push(...result.sources);
+            contents.push(result.text);
+        } catch {
+            session.failed++;
+            contents.push(WEB_SEARCH_CALL_FAILED_RESULT);
+        }
+    }
+    return contents;
+}
+
+/**
+ * 流式展示守卫:DSML 标记完整出现(或疑似未写完的前缀位于末尾)时,把推送给
+ * Telegram 的累计文本截断在标记之前,避免中途编辑把机器标记闪给用户。
+ * 最终消息由上层用清理后的全文整体编辑覆盖,故此处只需抑制展示。
+ */
+function guardStreamHandler(onStream: StreamHandler): StreamHandler {
+    return async text => {
+        const cut = dsmlStreamCutIndex(text);
+        await onStream(cut >= 0 ? text.slice(0, cut) : text);
+    };
+}
+
+/**
+ * 产出一轮「不带 tools」的回答并处理其中的 DSML:
+ * 流式路径此前完全不经过 DSML 处理(SSE 只取 delta 文本),模型在无 tools 的
+ * 补全轮次里想追加搜索时只能以 DSML 文本喊出——这里对流式累计全文与非流式
+ * 结果统一做「提取调用 + 清除标记」;检出 web_search 调用且允许追加时,真正
+ * 执行搜索(计入整轮上限)、注入 tool 结果、再补一轮最终补全。追加只做一轮,
+ * 第二轮再检出的调用只清除不再执行,防止循环。
+ */
+async function produceAnswer(
+    client: LLMClient,
+    options: CompletionOptions,
+    onStream: StreamHandler | null,
+    settings: AppSettings,
+    session: SearchSession,
+    tavilyApiKey: string,
+    allowFollowUp = true,
+): Promise<string> {
+    let text: string;
+    let calls: ToolCall[];
+    if (onStream) {
+        const raw = await consumeTextStream(
+            client.stream(options),
+            guardStreamHandler(onStream),
+            settings.telegramMinStreamInterval,
+        );
+        const parsed = parseDSMLToolCalls(raw);
+        text = parsed.text;
+        calls = parsed.toolCalls;
+    } else {
+        const result = await client.complete(options);
+        text = result.text;
+        calls = result.toolCalls ?? [];
+    }
+    const searchCalls = calls.filter(call => call.name === WEB_SEARCH_TOOL_NAME);
+    if (!allowFollowUp || !searchCalls.length) {
+        return text;
+    }
+    const contents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
+    const followMessages: Message[] = [
+        { role: 'assistant', content: text, toolCalls: searchCalls },
+        ...searchCalls.map((call, index): Message => ({
+            role: 'tool',
+            content: contents[index],
+            toolCallId: call.id,
+        })),
+    ];
+    return produceAnswer(
+        client,
+        { ...options, messages: [...options.messages, ...followMessages] },
+        onStream,
+        settings,
+        session,
+        tavilyApiKey,
+        false,
+    );
+}
+
+/**
  * 带 web_search 工具的一轮聊天(仅 chat-completions 且配置了 TAVILY_API_KEY 时走这里):
  * 第 1 次非流式请求带 tools 探测 tool_calls;模型不调工具则回到原流程
- * (流式场景改走原流式请求);调了 web_search 就逐个执行 Tavily 搜索(同一轮
- * 实际搜索封顶 MAX_WEB_SEARCH_CALLS_PER_ROUND 次,超出的调用回上限提示),
- * 把 assistant(tool_calls) + 每调用一条 tool(结果) 追加后发第 2 次请求生成
- * 最终回答(不再带 tools,最多 1 轮)。实际执行的搜索全部失败时降级为普通
- * 回答并在末尾加注记;个别失败只影响该调用的 tool 结果。
+ * (流式场景改走原流式请求);调了 web_search 就逐个执行 Tavily 搜索(整轮实际
+ * 搜索封顶 MAX_WEB_SEARCH_CALLS_PER_ROUND 次,超出的调用回上限提示),把
+ * assistant(tool_calls) + 每调用一条 tool(结果)追加后发第 2 次请求生成最终
+ * 回答(不再带 tools)。最终回答若以 DSML 文本追加搜索,同样执行一轮追加搜索。
+ * 实际执行的搜索全部失败时降级为普通回答并在末尾加注记;本轮用到搜索结果时
+ * 由 finalizeAnswer 在文末附信息源清单。
  */
 export async function chatWithWebSearchTool(
     client: LLMClient,
@@ -37,42 +196,24 @@ export async function chatWithWebSearchTool(
     settings: AppSettings,
     tavilyApiKey: string,
 ): Promise<string> {
-    const answer = async (opts: CompletionOptions): Promise<string> => {
-        if (onStream) {
-            return consumeTextStream(client.stream(opts), onStream, settings.telegramMinStreamInterval);
-        }
-        return (await client.complete(opts)).text;
-    };
-
+    const session = createSearchSession();
     const first = await client.complete({ ...options, tools: [WEB_SEARCH_TOOL] });
     const searchCalls = first.toolCalls?.filter(call => call.name === WEB_SEARCH_TOOL_NAME) ?? [];
     if (!searchCalls.length) {
         // 模型没调工具:非流式首轮结果即最终回答;流式场景改走原流式请求
-        return onStream ? answer(options) : first.text;
+        // (流式回答仍经 produceAnswer 做 DSML 提取/清除与追加搜索)
+        const text = onStream
+            ? await produceAnswer(client, options, onStream, settings, session, tavilyApiKey)
+            : first.text;
+        return finalizeAnswer(text, session);
     }
 
-    const toolContents: string[] = [];
-    let executed = 0;
-    let failed = 0;
-    for (const call of searchCalls) {
-        if (executed >= MAX_WEB_SEARCH_CALLS_PER_ROUND) {
-            toolContents.push(WEB_SEARCH_LIMIT_NOTE);
-            continue;
-        }
-        executed++;
-        try {
-            const query = parseWebSearchQuery(call);
-            if (!query) {
-                throw new Error('web_search called without a query');
-            }
-            toolContents.push(await searchTavily(query, tavilyApiKey, fetch, options.signal));
-        } catch {
-            failed++;
-            toolContents.push(WEB_SEARCH_CALL_FAILED_RESULT);
-        }
-    }
-    if (executed > 0 && failed === executed) {
-        return (await answer(options)) + WEB_SEARCH_FAILED_NOTE;
+    const toolContents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
+    if (session.executed > 0 && session.failed === session.executed) {
+        // 实际执行的搜索全部失败:降级为普通回答(收尾时 finalizeAnswer 附失败注记;
+        // 若降级回答里又检出 DSML 调用并搜成功,则改为附信息源清单)
+        const text = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+        return finalizeAnswer(text, session);
     }
     const toolMessages: Message[] = [
         { role: 'assistant', content: first.text, toolCalls: searchCalls },
@@ -82,7 +223,15 @@ export async function chatWithWebSearchTool(
             toolCallId: call.id,
         })),
     ];
-    return answer({ ...options, messages: [...options.messages, ...toolMessages] });
+    const text = await produceAnswer(
+        client,
+        { ...options, messages: [...options.messages, ...toolMessages] },
+        onStream,
+        settings,
+        session,
+        tavilyApiKey,
+    );
+    return finalizeAnswer(text, session);
 }
 
 /** 强制搜索注入的合成 tool call 的固定 id(无上游调用与之对应) */
@@ -90,11 +239,13 @@ export const FORCED_SEARCH_TOOL_CALL_ID = 'call_forced_search';
 
 /**
  * 强制联网搜索一轮聊天(/search 命令走这里,模型没得选):
- * 先执行一次 searchTavily(query),把一组合成的 assistant(tool_calls: web_search{query})
- * + tool(搜索结果) 作为真实工具交换追加到消息末尾,再发一次不带 tools 的请求
- * (流式场景走流式)让模型基于结果写最终回答。注入的是标准 tool 消息,模型按
- * System Prompt 自写文末注记的能力不受影响,故成功注记不在此硬编码。
- * 搜索失败时降级为普通回答 + 末尾 WEB_SEARCH_FAILED_NOTE 注记。
+ * 先执行一次 Tavily 搜索(计入整轮上限,占 1 次),把一组合成的
+ * assistant(tool_calls: web_search{query}) + tool(搜索结果)作为真实工具交换
+ * 追加到消息末尾,再发一次不带 tools 的请求(流式场景走流式)让模型基于结果
+ * 写最终回答。模型若对已注入结果不满足、在补全里以 DSML 文本追加搜索,
+ * produceAnswer 会检出并真正执行(受整轮上限约束)后再补一轮。文末信息源
+ * 清单由 finalizeAnswer 确定性追加;强制搜索失败时降级为普通回答 +
+ * 末尾 WEB_SEARCH_FAILED_NOTE 注记。
  */
 export async function chatWithForcedWebSearch(
     client: LLMClient,
@@ -104,18 +255,17 @@ export async function chatWithForcedWebSearch(
     tavilyApiKey: string,
     query: string,
 ): Promise<string> {
-    const answer = async (opts: CompletionOptions): Promise<string> => {
-        if (onStream) {
-            return consumeTextStream(client.stream(opts), onStream, settings.telegramMinStreamInterval);
-        }
-        return (await client.complete(opts)).text;
-    };
-
+    const session = createSearchSession();
+    session.executed++;
     let result: string;
     try {
-        result = await searchTavily(query, tavilyApiKey, fetch, options.signal);
+        const searched = await searchTavilyWithSources(query, tavilyApiKey, fetch, options.signal);
+        result = searched.text;
+        session.sources.push(...searched.sources);
     } catch {
-        return (await answer(options)) + WEB_SEARCH_FAILED_NOTE;
+        session.failed++;
+        const text = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+        return finalizeAnswer(text, session);
     }
     const call: ToolCall = {
         id: FORCED_SEARCH_TOOL_CALL_ID,
@@ -126,7 +276,15 @@ export async function chatWithForcedWebSearch(
         { role: 'assistant', content: '', toolCalls: [call] },
         { role: 'tool', content: result, toolCallId: call.id },
     ];
-    return answer({ ...options, messages: [...options.messages, ...toolMessages] });
+    const text = await produceAnswer(
+        client,
+        { ...options, messages: [...options.messages, ...toolMessages] },
+        onStream,
+        settings,
+        session,
+        tavilyApiKey,
+    );
+    return finalizeAnswer(text, session);
 }
 
 /** 走 HTTP 客户端的聊天协议(workers 有独立入口) */

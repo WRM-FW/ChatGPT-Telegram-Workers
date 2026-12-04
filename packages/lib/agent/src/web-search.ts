@@ -65,16 +65,36 @@ export function formatTavilyResults(data: any): string {
     return text ? truncate(text, TOTAL_RESULT_LIMIT) : 'No search results.';
 }
 
+/** 一条信息源(标题可为空,为空时清单里只写 URL) */
+export interface WebSearchSource {
+    title: string;
+    url: string;
+}
+
+/** 从 Tavily 响应里按返回顺序提取信息源(标题 + URL);无 URL 的条目跳过 */
+export function extractTavilySources(data: any): WebSearchSource[] {
+    const results = Array.isArray(data?.results) ? data.results : [];
+    const sources: WebSearchSource[] = [];
+    for (const result of results) {
+        const url = typeof result?.url === 'string' ? result.url.trim() : '';
+        if (!url) {
+            continue;
+        }
+        sources.push({ title: typeof result?.title === 'string' ? result.title.trim() : '', url });
+    }
+    return sources;
+}
+
 /**
- * 调用 Tavily 搜索 API,返回格式化文本。
+ * 调用 Tavily 搜索 API,返回格式化文本与结构化信息源。
  * 失败(HTTP 非 2xx / 网络错误)直接抛错,由调用方降级处理。
  */
-export async function searchTavily(
+export async function searchTavilyWithSources(
     query: string,
     apiKey: string,
     fetchFn: typeof fetch = fetch,
     signal?: AbortSignal,
-): Promise<string> {
+): Promise<{ text: string; sources: WebSearchSource[] }> {
     const response = await fetchFn(TAVILY_SEARCH_URL, {
         method: 'POST',
         headers: {
@@ -92,5 +112,16 @@ export async function searchTavily(
     if (!response.ok) {
         throw new Error(`Tavily search failed with HTTP ${response.status}`);
     }
-    return formatTavilyResults(await response.json());
+    const data = await response.json();
+    return { text: formatTavilyResults(data), sources: extractTavilySources(data) };
+}
+
+/** 调用 Tavily 搜索 API,只返回喂回模型的格式化文本(信息源用 searchTavilyWithSources) */
+export async function searchTavily(
+    query: string,
+    apiKey: string,
+    fetchFn: typeof fetch = fetch,
+    signal?: AbortSignal,
+): Promise<string> {
+    return (await searchTavilyWithSources(query, apiKey, fetchFn, signal)).text;
 }
