@@ -15,6 +15,8 @@ export default {
             models: 'switch chat model',
             admin: 'Open the admin panel (Mini App)',
             search: 'Search the web and answer the question, the complete command format is `/search question`, for example `/search weather in Beijing today`',
+            exa: 'Search the web with Exa only and answer the question, the complete command format is `/exa question`, for example `/exa how does retrieval augmented generation work`',
+            tavily: 'Search the web with Tavily only and answer the question, the complete command format is `/tavily question`, for example `/tavily weather in Beijing today`',
         },
         new: { new_chat_start: 'A new conversation has started' },
     },

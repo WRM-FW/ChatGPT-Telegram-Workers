@@ -11,7 +11,17 @@ import {
     WEB_SEARCH_FAILED_NOTE,
     WEB_SEARCH_LIMIT_NOTE,
 } from './providers';
-import { extractTavilySources, formatTavilyResults, parseWebSearchQuery, searchTavily } from './web-search';
+import {
+    extractExaSources,
+    extractTavilySources,
+    formatExaResults,
+    formatTavilyResults,
+    parseWebSearchQuery,
+    pickSearchEngine,
+    searchExaWithSources,
+    searchTavily,
+    searchWebWithSources,
+} from './web-search';
 
 const settings = normalizeConfig({}).settings;
 const baseOptions: CompletionOptions = {
@@ -123,7 +133,7 @@ describe('chatWithWebSearchTool', () => {
         const client = fakeClient({
             complete: async (_options, call) => (call === 1 ? toolCallResult : { text: '今天晴天,气温 2 到 15 度。' }),
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
 
         // 文末由代码附信息源清单(注记行 + 「标题：URL」一行)
         expect(text).toBe('今天晴天,气温 2 到 15 度。\n\n（本回答使用了联网搜索）\n天气：https://example.com');
@@ -145,7 +155,7 @@ describe('chatWithWebSearchTool', () => {
         const fetchMock = vi.fn();
         vi.stubGlobal('fetch', fetchMock);
         const client = fakeClient({ complete: async () => ({ text: '直接回答' }) });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
         expect(text).toBe('直接回答');
         expect(client.completeCalls).toHaveLength(1);
         expect(fetchMock).not.toHaveBeenCalled();
@@ -159,7 +169,7 @@ describe('chatWithWebSearchTool', () => {
                 yield '回答';
             },
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
         expect(text).toBe('流式回答');
         expect(client.streamCalls).toHaveLength(1);
         expect(client.streamCalls[0].tools).toBeUndefined();
@@ -174,7 +184,7 @@ describe('chatWithWebSearchTool', () => {
                 yield '的回答';
             },
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
         expect(text).toBe('带搜索的回答');
         expect(client.completeCalls).toHaveLength(1);
         expect(client.streamCalls).toHaveLength(1);
@@ -198,7 +208,7 @@ describe('chatWithWebSearchTool', () => {
         const client = fakeClient({
             complete: async (_options, call) => (call === 1 ? multiCallResult : { text: '两地都是晴天。' }),
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
 
         expect(text).toBe('两地都是晴天。');
         expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -227,7 +237,7 @@ describe('chatWithWebSearchTool', () => {
         const client = fakeClient({
             complete: async (_options, call) => (call === 1 ? fourCallResult : { text: '汇总回答' }),
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
 
         expect(text).toBe('汇总回答');
         expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -242,7 +252,7 @@ describe('chatWithWebSearchTool', () => {
         const client = fakeClient({
             complete: async (_options, call) => (call === 1 ? toolCallResult : { text: '普通回答' }),
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
         expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}`);
         expect(client.completeCalls).toHaveLength(2);
         // 降级的次轮请求不带工具消息
@@ -260,7 +270,7 @@ describe('chatWithForcedWebSearch', () => {
         );
         vi.stubGlobal('fetch', fetchMock);
         const client = fakeClient({ complete: async () => ({ text: '鹤壁今天晴天,适合出门。' }) });
-        const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, 'tvly-key', '鹤壁今天天气');
+        const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, { tavily: 'tvly-key' }, '鹤壁今天天气');
 
         // 文末由代码附信息源清单(注记行 + 「标题：URL」一行)
         expect(text).toBe('鹤壁今天晴天,适合出门。\n\n（本回答使用了联网搜索）\n天气：https://example.com/w');
@@ -296,7 +306,7 @@ describe('chatWithForcedWebSearch', () => {
                 yield '最终回答';
             },
         });
-        const text = await chatWithForcedWebSearch(client, baseOptions, async () => {}, settings, 'tvly-key', '问题');
+        const text = await chatWithForcedWebSearch(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' }, '问题');
 
         expect(text).toBe('流式最终回答');
         expect(client.completeCalls).toHaveLength(0);
@@ -309,7 +319,7 @@ describe('chatWithForcedWebSearch', () => {
     it('degrades to a plain answer with the failure note when Tavily fails', async () => {
         vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')));
         const client = fakeClient({ complete: async () => ({ text: '普通回答' }) });
-        const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, 'tvly-key', '问题');
+        const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, { tavily: 'tvly-key' }, '问题');
 
         expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}`);
         expect(client.completeCalls).toHaveLength(1);
@@ -416,7 +426,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
                 emitted.push(t);
             },
             settings,
-            'tvly-key',
+            { tavily: 'tvly-key' },
         );
 
         // 首轮结构化搜索 1 次 + DSML 追加搜索 1 次
@@ -477,7 +487,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
             baseOptions,
             async () => {},
             settings,
-            'tvly-key',
+            { tavily: 'tvly-key' },
             'GLM5.4介绍',
         );
 
@@ -515,7 +525,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
                 }
             },
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
 
         // 首轮已用满 3 次,追加调用不再真正执行 Tavily,但仍补一轮让模型写出回答
         expect(fetchMock).toHaveBeenCalledTimes(3);
@@ -553,7 +563,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
                 return { text: '两地都确认了。' };
             },
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
 
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(client.completeCalls).toHaveLength(3);
@@ -592,7 +602,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
             baseOptions,
             async () => {},
             settings,
-            'tvly-key',
+            { tavily: 'tvly-key' },
             '鹤壁今天天气',
         );
 
@@ -622,7 +632,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
                 }
             },
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
 
         // 没走结构化调用、流式回答里喊出 DSML:被检出并真正执行,而不是只清除
         expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -671,7 +681,7 @@ describe('length truncation continuation', () => {
                 streamed.push(t);
             },
             settings,
-            'tvly-key',
+            { tavily: 'tvly-key' },
         );
         // 续写轮被发起:消息里带半截回答(assistant)+ 续写指令(user)
         expect(client.streamCalls).toHaveLength(2);
@@ -696,7 +706,7 @@ describe('length truncation continuation', () => {
                     options.onStopReason?.('length');
                 })(),
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
         // 只续写一轮:共 2 次流式请求;仍被截断则明确标注,不静默
         expect(client.streamCalls).toHaveLength(2);
         expect(text).toContain('半截半截');
@@ -708,7 +718,7 @@ describe('length truncation continuation', () => {
             complete: async (_options, call) =>
                 call === 1 ? { text: '半截', stopReason: 'length' } : { text: '续写', stopReason: 'stop' },
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
         expect(client.completeCalls).toHaveLength(2);
         expect(client.completeCalls[1].messages.at(-1)).toMatchObject({
             role: 'user',
@@ -721,7 +731,7 @@ describe('length truncation continuation', () => {
         const client = fakeClient({
             complete: async () => ({ text: '完整回答', stopReason: 'stop' }),
         });
-        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
         expect(client.completeCalls).toHaveLength(1);
         expect(text).toBe('完整回答');
     });
@@ -751,7 +761,7 @@ describe('stalled / broken stream handling', () => {
                     })();
                 },
             });
-            const promise = chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+            const promise = chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
             // 推进 60 秒触发无活动看门狗:停滞被中止、走续写轮、最终正常收尾
             await vi.advanceTimersByTimeAsync(60_000);
             const text = await promise;
@@ -774,7 +784,7 @@ describe('stalled / broken stream handling', () => {
                         await new Promise(() => {});
                     })(),
             });
-            const promise = chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+            const promise = chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
             await vi.advanceTimersByTimeAsync(120_000);
             const text = await promise;
             // 只续写一轮;两轮都停滞则附中断注记,绝不静默交付半截回答
@@ -807,11 +817,277 @@ describe('stalled / broken stream handling', () => {
             baseOptions,
             async () => {},
             settings,
-            'tvly-key',
+            { tavily: 'tvly-key' },
             '鹤壁天气',
         );
         // 流抛错只保留部分文本,但收尾逻辑仍执行:信息源清单照常附上
         expect(text).toContain('开头内容');
         expect(text).toContain('（本回答使用了联网搜索）\n天气：https://example.com');
+    });
+});
+
+function exaResponse(body: any, status = 200): Response {
+    return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+}
+
+const EXA_RESULT_BODY = {
+    results: [
+        {
+            title: 'Exa 结果一',
+            url: 'https://example.com/exa1',
+            text: '正文'.repeat(500),
+            highlights: ['高亮片段一', '高亮片段二'],
+        },
+        { title: 'Exa 结果二', url: 'https://example.com/exa2', text: '第二条正文' },
+        { title: '无链接结果', text: '没有 URL 应被跳过' },
+    ],
+};
+
+/** 按 URL 区分 Tavily / Exa 的 fetch 桩;impl 返回 Response 或抛错 */
+function engineFetchStub(impl: { tavily?: (body: any) => Promise<Response>; exa?: (body: any) => Promise<Response> }) {
+    return vi.fn().mockImplementation(async (url: string, init: any) => {
+        const body = init?.body ? JSON.parse(init.body) : {};
+        if (`${url}`.startsWith('https://api.tavily.com/')) {
+            if (!impl.tavily) {
+                throw new Error('tavily not expected');
+            }
+            return impl.tavily(body);
+        }
+        if (`${url}`.startsWith('https://api.exa.ai/')) {
+            if (!impl.exa) {
+                throw new Error('exa not expected');
+            }
+            return impl.exa(body);
+        }
+        throw new Error(`unexpected fetch: ${url}`);
+    });
+}
+
+describe('Exa result mapping', () => {
+    it('formats results with highlights preferred over text and the same shape as Tavily', () => {
+        const text = formatExaResults(EXA_RESULT_BODY);
+        expect(text).toContain('[1] Exa 结果一\nhttps://example.com/exa1\n高亮片段一 … 高亮片段二');
+        expect(text).toContain('[2] Exa 结果二\nhttps://example.com/exa2\n第二条正文');
+        expect(text.length).toBeLessThanOrEqual(2001);
+    });
+
+    it('falls back to a placeholder when empty', () => {
+        expect(formatExaResults({})).toBe('No search results.');
+        expect(formatExaResults({ results: [] })).toBe('No search results.');
+    });
+
+    it('extracts title/url pairs in order and skips entries without a URL', () => {
+        expect(extractExaSources(EXA_RESULT_BODY)).toEqual([
+            { title: 'Exa 结果一', url: 'https://example.com/exa1' },
+            { title: 'Exa 结果二', url: 'https://example.com/exa2' },
+        ]);
+    });
+
+    it('posts to the Exa API with the documented endpoint, header and payload', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(exaResponse(EXA_RESULT_BODY));
+        const { text, sources } = await searchExaWithSources('q', 'exa-key', fetchMock as any);
+        expect(text).toContain('Exa 结果一');
+        expect(sources).toHaveLength(2);
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('https://api.exa.ai/search');
+        expect(init.headers['x-api-key']).toBe('exa-key');
+        const body = JSON.parse(init.body);
+        expect(body.query).toBe('q');
+        expect(body.type).toBe('auto');
+        expect(body.numResults).toBe(3);
+        expect(body.contents.highlights).toBe(true);
+        expect(body.contents.text.maxCharacters).toBeGreaterThan(0);
+    });
+
+    it('throws on HTTP failure', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(exaResponse({}, 401));
+        await expect(searchExaWithSources('q', 'bad', fetchMock as any)).rejects.toThrow('HTTP 401');
+    });
+});
+
+describe('pickSearchEngine routing', () => {
+    const both = { tavily: 'tk', exa: 'ek' };
+
+    it('routes freshness queries to Tavily', () => {
+        expect(pickSearchEngine('今天北京的天气怎么样', both)).toBe('tavily');
+        expect(pickSearchEngine('最新新闻头条', both)).toBe('tavily');
+        expect(pickSearchEngine('latest stock price of AAPL', both)).toBe('tavily');
+        expect(pickSearchEngine('2026-12-04 的黄金价格', both)).toBe('tavily');
+        expect(pickSearchEngine('12月4日的发布会有什么', both)).toBe('tavily');
+    });
+
+    it('routes research queries to Exa', () => {
+        expect(pickSearchEngine('检索增强生成的原理是什么', both)).toBe('exa');
+        expect(pickSearchEngine('为什么天空是蓝色的', both)).toBe('exa');
+        expect(pickSearchEngine('对比一下 Postgres 和 MySQL 的区别', both)).toBe('exa');
+        expect(pickSearchEngine('how does photosynthesis work', both)).toBe('exa');
+    });
+
+    it('defaults to Tavily without any signal', () => {
+        expect(pickSearchEngine('法国的首都是哪里', both)).toBe('tavily');
+        expect(pickSearchEngine('写一首关于秋天的诗', both)).toBe('tavily');
+    });
+
+    it('falls back to the only configured engine', () => {
+        expect(pickSearchEngine('为什么天空是蓝色的', { tavily: 'tk' })).toBe('tavily');
+        expect(pickSearchEngine('今天天气', { exa: 'ek' })).toBe('exa');
+        expect(pickSearchEngine('今天天气', {})).toBeNull();
+    });
+
+    it('honours a forced engine only when it is configured', () => {
+        expect(pickSearchEngine('今天天气', both, 'exa')).toBe('exa');
+        expect(pickSearchEngine('为什么天空是蓝色的', both, 'tavily')).toBe('tavily');
+        expect(pickSearchEngine('今天天气', { tavily: 'tk' }, 'exa')).toBeNull();
+    });
+});
+
+describe('searchWebWithSources failover', () => {
+    it('fails over to Exa when the Tavily request throws', async () => {
+        const fetchMock = engineFetchStub({
+            tavily: async () => {
+                throw new Error('tavily down');
+            },
+            exa: async () => exaResponse(EXA_RESULT_BODY),
+        });
+        const result = await searchWebWithSources('今天天气', { tavily: 'tk', exa: 'ek' }, { fetchFn: fetchMock as any });
+        expect(result.engine).toBe('exa');
+        expect(result.sources).toHaveLength(2);
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('fails over to Tavily when Exa returns no results for a research query', async () => {
+        const fetchMock = engineFetchStub({
+            exa: async () => exaResponse({ results: [] }),
+            tavily: async () => tavilyResponse({ answer: 'T', results: [{ title: 'T1', url: 'https://t.example', content: 'c' }] }),
+        });
+        const result = await searchWebWithSources('为什么天空是蓝色的', { tavily: 'tk', exa: 'ek' }, { fetchFn: fetchMock as any });
+        expect(result.engine).toBe('tavily');
+        expect(result.sources).toEqual([{ title: 'T1', url: 'https://t.example' }]);
+    });
+
+    it('throws when both engines fail', async () => {
+        const fetchMock = engineFetchStub({
+            tavily: async () => {
+                throw new Error('tavily down');
+            },
+            exa: async () => {
+                throw new Error('exa down');
+            },
+        });
+        await expect(
+            searchWebWithSources('今天天气', { tavily: 'tk', exa: 'ek' }, { fetchFn: fetchMock as any }),
+        ).rejects.toThrow();
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('never fails over when an engine is forced', async () => {
+        const fetchMock = engineFetchStub({
+            exa: async () => {
+                throw new Error('exa down');
+            },
+            tavily: async () => tavilyResponse({ answer: 'T', results: [] }),
+        });
+        await expect(
+            searchWebWithSources('问题', { tavily: 'tk', exa: 'ek' }, { preference: 'exa', fetchFn: fetchMock as any }),
+        ).rejects.toThrow('exa down');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses Tavily only when Exa is not configured', async () => {
+        const fetchMock = engineFetchStub({
+            tavily: async () => tavilyResponse({ answer: 'T', results: [{ title: 'T1', url: 'https://t.example', content: 'c' }] }),
+        });
+        const result = await searchWebWithSources('为什么天空是蓝色的', { tavily: 'tk' }, { fetchFn: fetchMock as any });
+        expect(result.engine).toBe('tavily');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('dual-engine chat pipeline', () => {
+    it('routes a research tool call to Exa and appends its sources', async () => {
+        const fetchMock = engineFetchStub({ exa: async () => exaResponse(EXA_RESULT_BODY) });
+        vi.stubGlobal('fetch', fetchMock);
+        const researchCall: CompletionResult = {
+            text: '',
+            stopReason: 'tool_calls',
+            toolCalls: [{ id: 'call_1', name: 'web_search', arguments: '{"query":"为什么天空是蓝色的"}' }],
+        };
+        const client = fakeClient({
+            complete: async (_options, call) => (call === 1 ? researchCall : { text: '因为瑞利散射。' }),
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tk', exa: 'ek' });
+        expect(text).toBe(
+            '因为瑞利散射。\n\n（本回答使用了联网搜索）\nExa 结果一：https://example.com/exa1\nExa 结果二：https://example.com/exa2',
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(`${fetchMock.mock.calls[0][0]}`).toContain('api.exa.ai');
+    });
+
+    it('forced search fails over from Tavily to Exa and lists Exa sources', async () => {
+        const fetchMock = engineFetchStub({
+            tavily: async () => {
+                throw new Error('tavily down');
+            },
+            exa: async () => exaResponse(EXA_RESULT_BODY),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const client = fakeClient({ complete: async () => ({ text: '基于 Exa 的回答' }) });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            null,
+            settings,
+            { tavily: 'tk', exa: 'ek' },
+            '今天有什么新闻',
+        );
+        expect(text).toContain('基于 Exa 的回答');
+        expect(text).toContain('Exa 结果一：https://example.com/exa1');
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('forced /exa does not fail over: failure note plus a hint to try /tavily', async () => {
+        const fetchMock = engineFetchStub({
+            exa: async () => {
+                throw new Error('exa down');
+            },
+            tavily: async () => tavilyResponse({ answer: 'T', results: [] }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const client = fakeClient({ complete: async () => ({ text: '普通回答' }) });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            null,
+            settings,
+            { tavily: 'tk', exa: 'ek' },
+            '某个问题',
+            undefined,
+            'exa',
+        );
+        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}\n（可改用 /tavily <问题> 重试）`);
+        // 只打了 Exa 一次, Tavily 从未被调用
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(`${fetchMock.mock.calls[0][0]}`).toContain('api.exa.ai');
+    });
+
+    it('forced /tavily uses only Tavily even for a research query', async () => {
+        const fetchMock = engineFetchStub({
+            tavily: async () => tavilyResponse({ answer: 'T', results: [{ title: 'T1', url: 'https://t.example', content: 'c' }] }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const client = fakeClient({ complete: async () => ({ text: '回答' }) });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            null,
+            settings,
+            { tavily: 'tk', exa: 'ek' },
+            '为什么天空是蓝色的',
+            undefined,
+            'tavily',
+        );
+        expect(text).toContain('T1：https://t.example');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(`${fetchMock.mock.calls[0][0]}`).toContain('api.tavily.com');
     });
 });

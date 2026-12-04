@@ -25,6 +25,8 @@ class Environment {
     TELEGRAM_SECRET_TOKEN = '';
     /** 可选:Tavily 联网搜索 API Key,设置后 chat-completions 聊天管线启用 web_search 工具调用;不设即关闭 */
     TAVILY_API_KEY = '';
+    /** 可选:Exa 联网搜索 API Key,与 TAVILY_API_KEY 组成双引擎(自动路由 + 故障转移);不设时 Exa 不可用、auto 恒走 Tavily */
+    EXA_API_KEY = '';
     /** 可选:公网 HTTPS 地址,设置后优先于 KV 配置里的 publicBaseUrl */
     PUBLIC_BASE_URL = '';
 
@@ -97,6 +99,13 @@ class Environment {
             `${source.TAVILY_API_KEY}`.trim() !== ''
         ) {
             this.TAVILY_API_KEY = `${source.TAVILY_API_KEY}`.trim();
+        }
+        if (
+            source.EXA_API_KEY !== undefined &&
+            source.EXA_API_KEY !== null &&
+            `${source.EXA_API_KEY}`.trim() !== ''
+        ) {
+            this.EXA_API_KEY = `${source.EXA_API_KEY}`.trim();
         }
     }
 

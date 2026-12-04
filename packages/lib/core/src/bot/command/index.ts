@@ -12,6 +12,7 @@ import { MENU_COMMANDS } from './menu-commands';
 import {
     AdminCommandHandler,
     EchoCommandHandler,
+    ExaCommandHandler,
     HelpCommandHandler,
     ImgCommandHandler,
     ModelsCommandHandler,
@@ -20,6 +21,7 @@ import {
     SearchCommandHandler,
     StartCommandHandler,
     SystemCommandHandler,
+    TavilyCommandHandler,
     VersionCommandHandler,
 } from './system';
 
@@ -68,6 +70,8 @@ const SYSTEM_COMMANDS: CommandHandler[] = [
     new SystemCommandHandler(),
     new ModelsCommandHandler(),
     new SearchCommandHandler(),
+    new ExaCommandHandler(),
+    new TavilyCommandHandler(),
     new HelpCommandHandler(),
     new SetEnvCommandHandler(),
     new SetEnvsCommandHandler(),
@@ -226,10 +230,11 @@ export async function handleCommandMessage(
         }
     }
 
-    // `/search@<任意名>` 兜底归一化:群聊中 GroupMention 通常已按 bot_command
-    // 实体剥掉 @后缀,但私聊或实体缺失时会残留;在此还原为 /search,
-    // 保证插件与系统命令都能按裸命令匹配。
-    text = text.replace(/^\/search@\S+(?=\s|$)/, '/search');
+    // `/search@<任意名>`、`/exa@<任意名>`、`/tavily@<任意名>` 兜底归一化:
+    // 群聊中 GroupMention 通常已按 bot_command 实体剥掉 @后缀,但私聊或
+    // 实体缺失时会残留;在此还原为裸命令,保证插件与系统命令都能按裸
+    // 命令匹配。
+    text = text.replace(/^\/(search|exa|tavily)@\S+(?=\s|$)/, '/$1');
 
     if (ENV.CONFIG.settings.devMode) {
         // 插入调试命令(仅在请求内,避免污染全局注册表)

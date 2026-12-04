@@ -12,6 +12,7 @@ interface Recorded {
     telegramTexts: string[];
     llmBodies: any[];
     tavilyBodies: any[];
+    exaBodies: any[];
     pluginCalls: number;
 }
 
@@ -21,7 +22,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 /** 按 URL 路由的 fetch 桩:Telegram API / LLM(chat-completions)/ Tavily / 插件目标 */
 function stubFetchRouter(): Recorded {
-    const recorded: Recorded = { telegramTexts: [], llmBodies: [], tavilyBodies: [], pluginCalls: 0 };
+    const recorded: Recorded = { telegramTexts: [], llmBodies: [], tavilyBodies: [], exaBodies: [], pluginCalls: 0 };
     globalThis.fetch = (async (input: any, init?: any) => {
         const url = `${input}`;
         const body = init?.body ? JSON.parse(init.body) : {};
@@ -39,6 +40,19 @@ function stubFetchRouter(): Recorded {
             return jsonResponse({
                 answer: '搜索答案:鹤壁今天晴天。',
                 results: [{ title: '天气预报', url: 'https://example.com/w', content: '晴,2-15℃' }],
+            });
+        }
+        if (url.startsWith('https://api.exa.ai/')) {
+            recorded.exaBodies.push(body);
+            return jsonResponse({
+                results: [
+                    {
+                        title: 'Exa 天气',
+                        url: 'https://example.com/e',
+                        text: 'Exa正文:鹤壁晴',
+                        highlights: ['Exa答案:鹤壁今天晴天。'],
+                    },
+                ],
             });
         }
         if (url.startsWith('https://llm.test/')) {
@@ -204,5 +218,78 @@ describe('/search forced web search command', () => {
         expect(recorded.telegramTexts.some(t => t.includes('插件搜索结果'))).toBe(true);
         expect(recorded.llmBodies).toHaveLength(0);
         expect(recorded.tavilyBodies).toHaveLength(0);
+    });
+});
+
+describe('/exa and /tavily forced engine commands', () => {
+    function seedEnvWithExa(): void {
+        seedEnv();
+        ENV.merge({ EXA_API_KEY: '<redacted>' });
+    }
+
+    it('/exa replies with usage only when the query is empty', async () => {
+        const recorded = stubFetchRouter();
+        seedEnvWithExa();
+        await handleUpdate(TOKEN, privateMessage('/exa'));
+        expect(recorded.telegramTexts.some(t => t.includes('用法：/exa <你想查的问题>'))).toBe(true);
+        expect(recorded.exaBodies).toHaveLength(0);
+        expect(recorded.tavilyBodies).toHaveLength(0);
+        expect(recorded.llmBodies).toHaveLength(0);
+    });
+
+    it('/exa forces exactly one Exa search and never touches Tavily', async () => {
+        const recorded = stubFetchRouter();
+        seedEnvWithExa();
+        await handleUpdate(TOKEN, privateMessage('/exa 鹤壁今天天气'));
+        expect(recorded.exaBodies).toHaveLength(1);
+        expect(recorded.exaBodies[0].query).toBe('鹤壁今天天气');
+        expect(recorded.tavilyBodies).toHaveLength(0);
+        expect(recorded.llmBodies).toHaveLength(1);
+        expect(JSON.stringify(recorded.llmBodies[0].messages)).toContain('Exa答案:鹤壁今天晴天。');
+        expect(recorded.telegramTexts.some(t => t.includes('模型基于搜索的回答'))).toBe(true);
+    });
+
+    it('/exa reports a clear hint when EXA_API_KEY is not configured', async () => {
+        const recorded = stubFetchRouter();
+        seedEnv();
+        ENV.EXA_API_KEY = '';
+        await handleUpdate(TOKEN, privateMessage('/exa 鹤壁今天天气'));
+        expect(recorded.telegramTexts.some(t => t.includes('Exa 未配置'))).toBe(true);
+        expect(recorded.exaBodies).toHaveLength(0);
+        expect(recorded.tavilyBodies).toHaveLength(0);
+        expect(recorded.llmBodies).toHaveLength(0);
+    });
+
+    it('recognizes the group /exa@Bot form via the bot_command entity', async () => {
+        const recorded = stubFetchRouter();
+        seedEnvWithExa();
+        const text = `/exa@${BOT_NAME} 鹤壁今天天气`;
+        const entities = [
+            { type: 'bot_command', offset: 0, length: `/exa@${BOT_NAME}`.length },
+        ] as Telegram.MessageEntity[];
+        await handleUpdate(TOKEN, groupMessage(text, entities));
+        expect(recorded.exaBodies).toHaveLength(1);
+        expect(recorded.exaBodies[0].query).toBe('鹤壁今天天气');
+        expect(recorded.telegramTexts.some(t => t.includes('模型基于搜索的回答'))).toBe(true);
+    });
+
+    it('/tavily replies with usage only when the query is empty', async () => {
+        const recorded = stubFetchRouter();
+        seedEnvWithExa();
+        await handleUpdate(TOKEN, privateMessage('/tavily'));
+        expect(recorded.telegramTexts.some(t => t.includes('用法：/tavily <你想查的问题>'))).toBe(true);
+        expect(recorded.tavilyBodies).toHaveLength(0);
+        expect(recorded.exaBodies).toHaveLength(0);
+        expect(recorded.llmBodies).toHaveLength(0);
+    });
+
+    it('/tavily forces Tavily even for a research-style query', async () => {
+        const recorded = stubFetchRouter();
+        seedEnvWithExa();
+        await handleUpdate(TOKEN, privateMessage('/tavily 为什么天空是蓝色的'));
+        expect(recorded.tavilyBodies).toHaveLength(1);
+        expect(recorded.tavilyBodies[0].query).toBe('为什么天空是蓝色的');
+        expect(recorded.exaBodies).toHaveLength(0);
+        expect(recorded.llmBodies).toHaveLength(1);
     });
 });

@@ -15,6 +15,8 @@ export default {
             models: 'Mudar o modelo de diálogo',
             admin: 'Abrir o painel de administração (Mini App)',
             search: 'Pesquisar na web e responder à pergunta, o formato completo do comando é `/search pergunta`, por exemplo `/search tempo em Pequim hoje`',
+            exa: 'Pesquisar na web apenas com o Exa e responder à pergunta, o formato completo do comando é `/exa pergunta`, por exemplo `/exa como funciona a geração aumentada por recuperação`',
+            tavily: 'Pesquisar na web apenas com o Tavily e responder à pergunta, o formato completo do comando é `/tavily pergunta`, por exemplo `/tavily tempo em Pequim hoje`',
         },
         new: { new_chat_start: 'Uma nova conversa foi iniciada' },
     },

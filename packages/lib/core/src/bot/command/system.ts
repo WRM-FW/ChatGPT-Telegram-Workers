@@ -1,4 +1,4 @@
-import type { HistoryModifierResult, Message } from '@chatgpt-telegram-workers/agent';
+import type { HistoryModifierResult, Message, SearchEnginePreference } from '@chatgpt-telegram-workers/agent';
 import type * as Telegram from 'telegram-bot-api-types';
 import type { WorkerContext } from '../context';
 import type { CommandHandler } from './types';
@@ -289,31 +289,67 @@ export class ModelsCommandHandler implements CommandHandler {
 }
 
 /**
- * /search <问题>:强制联网搜索 —— 不依赖模型自觉调工具,代码先执行一次
- * Tavily 搜索并把结果注入,再让模型写最终回答(见 agent 的 chatForcedSearch)。
- * 注意:后台仍启用同名 /search 插件时插件会先拦截本命令(分发顺序所致),
- * 需在管理后台禁用该插件后本命令才生效。
+ * 强制联网搜索命令的共用实现:/search 走双引擎自动路由,/exa、/tavily 分别
+ * 强制指定单个引擎。不依赖模型自觉调工具,代码先执行一次搜索并把结果
+ * 注入,再让模型写最终回答(见 agent 的 chatForcedSearch)。
+ * 注意:后台仍启用同名插件命令时插件会先拦截(分发顺序所致),需在管理
+ * 后台禁用同名插件后本命令才生效。
  */
-export class SearchCommandHandler implements CommandHandler {
-    command = '/search';
+abstract class BaseForcedSearchCommandHandler implements CommandHandler {
+    abstract command: string;
     scopes = ['all_private_chats', 'all_group_chats', 'all_chat_administrators'];
+    /** 本命令强制的引擎偏好(/search 为 auto) */
+    protected abstract preference: SearchEnginePreference;
+    /** 该命令在当前配置下不可用时返回的提示;null 表示可用 */
+    protected abstract unavailableHint(): string | null;
+
     handle = async (message: Telegram.Message, subcommand: string, context: WorkerContext): Promise<Response> => {
         const sender = MessageSender.fromMessage(context.SHARE_CONTEXT.botToken, message);
         const query = subcommand.trim();
         if (!query) {
-            // 空参数只回用法,不调模型、不调 Tavily
-            return sender.sendPlainText('用法：/search <你想查的问题>');
+            // 空参数只回用法,不调模型、不调搜索
+            return sender.sendPlainText(`用法：${this.command} <你想查的问题>`);
         }
-        if (!ENV.TAVILY_API_KEY) {
-            return sender.sendPlainText('ERROR: 联网搜索未配置（缺少 TAVILY_API_KEY）');
+        const hint = this.unavailableHint();
+        if (hint) {
+            return sender.sendPlainText(hint);
         }
         const agent = loadChatLLM(ENV.CONFIG);
         if (!agent?.chatForcedSearch) {
             return sender.sendPlainText('ERROR: 当前聊天提供商不支持强制联网搜索');
         }
         const params: Message = { role: 'user', content: query };
-        return chatWithMessage(message, params, context, null, query);
+        return chatWithMessage(message, params, context, null, query, this.preference);
     };
+}
+
+/** /search <问题>:强制联网搜索(双引擎自动路由 + 故障转移) */
+export class SearchCommandHandler extends BaseForcedSearchCommandHandler {
+    command = '/search';
+    protected preference: SearchEnginePreference = 'auto';
+    protected unavailableHint(): string | null {
+        return !ENV.TAVILY_API_KEY && !ENV.EXA_API_KEY
+            ? 'ERROR: 联网搜索未配置（缺少 TAVILY_API_KEY 与 EXA_API_KEY）'
+            : null;
+    }
+}
+
+/** /exa <问题>:强制只用 Exa 搜索,不做自动转移 */
+export class ExaCommandHandler extends BaseForcedSearchCommandHandler {
+    command = '/exa';
+    protected preference: SearchEnginePreference = 'exa';
+    protected unavailableHint(): string | null {
+        return !ENV.EXA_API_KEY ? 'Exa 未配置（缺少 EXA_API_KEY），可改用 /search 或 /tavily' : null;
+    }
+}
+
+/** /tavily <问题>:强制只用 Tavily 搜索,不做自动转移 */
+export class TavilyCommandHandler extends BaseForcedSearchCommandHandler {
+    command = '/tavily';
+    protected preference: SearchEnginePreference = 'tavily';
+    protected unavailableHint(): string | null {
+        return !ENV.TAVILY_API_KEY ? 'Tavily 未配置（缺少 TAVILY_API_KEY），可改用 /search 或 /exa' : null;
+    }
 }
 
 export class EchoCommandHandler implements CommandHandler {

@@ -88,3 +88,33 @@ describe('commandsBindScope / commandsDocument with /search (real i18n descripti
         expect(commandsDocument()).toContainEqual({ command: '/search', description: realDesc });
     });
 });
+
+describe('MENU_COMMANDS whitelist for /exa and /tavily', () => {
+    it('includes /exa and /tavily after /search', () => {
+        expect(MENU_COMMANDS).toContain('/exa');
+        expect(MENU_COMMANDS).toContain('/tavily');
+        expect(MENU_COMMANDS.indexOf('/exa')).toBeGreaterThan(MENU_COMMANDS.indexOf('/search'));
+        expect(MENU_COMMANDS.indexOf('/tavily')).toBeGreaterThan(MENU_COMMANDS.indexOf('/exa'));
+    });
+
+    it.each(['en', 'zh-hans', 'zh-hant', 'pt'])('language %s ships non-empty command.help.exa and command.help.tavily', (lang) => {
+        const help = loadI18n(lang).command.help;
+        expect(typeof help['exa']).toBe('string');
+        expect(help['exa'].length).toBeGreaterThan(0);
+        expect(typeof help['tavily']).toBe('string');
+        expect(help['tavily'].length).toBeGreaterThan(0);
+    });
+
+    it('registers /exa and /tavily with the real descriptions in all three scopes', () => {
+        const bound = commandsBindScope();
+        for (const scope of SEARCH_SCOPES) {
+            for (const cmd of ['/exa', '/tavily']) {
+                const entry = bound[scope].commands.find(c => c.command === cmd);
+                expect(entry).toEqual({ command: cmd, description: ENV.I18N.command.help[cmd.substring(1)] });
+            }
+        }
+        const doc = commandsDocument();
+        expect(doc).toContainEqual({ command: '/exa', description: ENV.I18N.command.help['exa'] });
+        expect(doc).toContainEqual({ command: '/tavily', description: ENV.I18N.command.help['tavily'] });
+    });
+});

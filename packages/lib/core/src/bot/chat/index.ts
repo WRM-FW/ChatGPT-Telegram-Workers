@@ -1,4 +1,10 @@
-import type { HistoryModifier, Message, Part, StreamHandler } from '@chatgpt-telegram-workers/agent';
+import type {
+    HistoryModifier,
+    Message,
+    Part,
+    SearchEnginePreference,
+    StreamHandler,
+} from '@chatgpt-telegram-workers/agent';
 import type * as Telegram from 'telegram-bot-api-types';
 import type { WorkerContext } from '../context';
 import { loadChatLLM, requestCompletionsFromLLM } from '@chatgpt-telegram-workers/agent';
@@ -108,6 +114,7 @@ export async function chatWithMessage(
     context: WorkerContext,
     modifier: HistoryModifier | null,
     forcedSearchQuery?: string | null,
+    forcedSearchPreference: SearchEnginePreference = 'auto',
 ): Promise<Response> {
     const sender = MessageSender.fromMessage(context.SHARE_CONTEXT.botToken, message);
     // 当前流式编辑目标(占位消息)的 id;渐进定稿后会换成新占位消息的 id,
@@ -354,6 +361,7 @@ export async function chatWithMessage(
             // 用已生成文本收尾——新轮次的 fetch 只会挤占投递额度,甚至让
             // 整轮撞限后连已生成内容都投不出去。预算未启用时恒放行。
             () => !subrequestBudgetReached(),
+            forcedSearchPreference,
         );
         if (nextEnableTime !== null && nextEnableTime > Date.now()) {
             await new Promise(resolve => setTimeout(resolve, (nextEnableTime ?? 0) - Date.now()));

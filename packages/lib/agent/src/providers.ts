@@ -11,11 +11,15 @@ import {
 import { ENV } from '@chatgpt-telegram-workers/config';
 import { consumeTextStream } from './stream';
 import {
+    isEngineAvailable,
     MAX_WEB_SEARCH_CALLS_PER_ROUND,
     parseWebSearchQuery,
-    searchTavilyWithSources,
+    searchWebWithSources,
     WEB_SEARCH_TOOL,
     WEB_SEARCH_TOOL_NAME,
+    type SearchEngine,
+    type SearchEnginePreference,
+    type WebSearchKeys,
     type WebSearchSource,
 } from './web-search';
 
@@ -30,6 +34,12 @@ export const WEB_SEARCH_LIMIT_NOTE = `Search skipped: at most ${MAX_WEB_SEARCH_C
 
 /** 单个调用搜索失败时回复的 tool 结果(同轮其他调用仍可成功) */
 const WEB_SEARCH_CALL_FAILED_RESULT = 'Search failed for this query.';
+
+/** 指定引擎的强制搜索失败、且另一引擎可用时,在失败注记后给出的改用提示(按失败引擎索引) */
+export const FORCED_ENGINE_FAILURE_HINTS: Record<SearchEngine, string> = {
+    exa: '\n（可改用 /tavily <问题> 重试）',
+    tavily: '\n（可改用 /exa <问题> 重试）',
+};
 
 /** 视为「被输出长度上限截断」的停止原因(各协议命名不同:chat-completions=length、anthropic=max_tokens、responses=max_output_tokens) */
 const LENGTH_STOP_REASONS = new Set(['length', 'max_tokens', 'max_output_tokens']);
@@ -50,8 +60,9 @@ export const CONTINUATION_INSTRUCTION =
 
 /**
  * 本轮搜索会话:跨阶段(工具首轮 / DSML 追加轮 / 强制搜索)共享计数与信息源。
- * 计数口径:MAX_WEB_SEARCH_CALLS_PER_ROUND 是「整轮对话实际执行 Tavily 的总次数」
- * 上限,所有阶段合并计数(强制搜索本身占 1 次);信息源按注入顺序收集,
+ * 计数口径:MAX_WEB_SEARCH_CALLS_PER_ROUND 是「整轮对话实际执行搜索的总次数」
+ * 上限(双引擎合并计数,故障转移是同一次调用内部的重试、不另占名额),
+ * 所有阶段合并计数(强制搜索本身占 1 次);信息源按注入顺序收集,
  * 收尾时按 URL 去重后附到回答末尾。
  */
 interface SearchSession {
@@ -101,8 +112,9 @@ function finalizeAnswer(text: string, session: SearchSession): string {
 async function executeSearchCalls(
     session: SearchSession,
     calls: ToolCall[],
-    tavilyApiKey: string,
+    searchKeys: WebSearchKeys,
     signal?: AbortSignal,
+    preference: SearchEnginePreference = 'auto',
 ): Promise<string[]> {
     const contents: string[] = [];
     for (const call of calls) {
@@ -116,7 +128,7 @@ async function executeSearchCalls(
             if (!query) {
                 throw new Error('web_search called without a query');
             }
-            const result = await searchTavilyWithSources(query, tavilyApiKey, fetch, signal);
+            const result = await searchWebWithSources(query, searchKeys, { preference, signal });
             session.sources.push(...result.sources);
             contents.push(result.text);
         } catch {
@@ -169,10 +181,11 @@ async function produceAnswer(
     onStream: StreamHandler | null,
     settings: AppSettings,
     session: SearchSession,
-    tavilyApiKey: string,
+    searchKeys: WebSearchKeys,
     allowFollowUp = true,
     allowContinuation = true,
     guard?: GenerationRoundGuard,
+    preference: SearchEnginePreference = 'auto',
 ): Promise<ProducedAnswer> {
     let text: string;
     let calls: ToolCall[];
@@ -214,7 +227,7 @@ async function produceAnswer(
             console.error('[agent] generation round skipped: subrequest budget guard declined a follow-up round');
             return { text, stopReason };
         }
-        const contents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
+        const contents = await executeSearchCalls(session, searchCalls, searchKeys, options.signal, preference);
         const followMessages: Message[] = [
             { role: 'assistant', content: text, toolCalls: searchCalls },
             ...searchCalls.map((call, index): Message => ({
@@ -230,10 +243,11 @@ async function produceAnswer(
                 onStream,
                 settings,
                 session,
-                tavilyApiKey,
+                searchKeys,
                 false,
                 allowContinuation,
                 guard,
+                preference,
             );
         } catch (e) {
             // 追加轮抛错(如非流式 complete 失败)时不连累已生成的内容:
@@ -273,10 +287,11 @@ async function produceAnswer(
                     joinedStream,
                     settings,
                     session,
-                    tavilyApiKey,
+                    searchKeys,
                     false,
                     false,
                     guard,
+                    preference,
                 );
                 return { text: text + cont.text.replace(/^\s+/, ''), stopReason: cont.stopReason };
             } catch (e) {
@@ -290,9 +305,10 @@ async function produceAnswer(
 }
 
 /**
- * 带 web_search 工具的一轮聊天(仅 chat-completions 且配置了 TAVILY_API_KEY 时走这里):
+ * 带 web_search 工具的一轮聊天(仅 chat-completions 且至少配置了一个搜索
+ * 引擎 Key 时走这里;模型不感知引擎,路由在搜索实现内部完成):
  * 第 1 次非流式请求带 tools 探测 tool_calls;模型不调工具则回到原流程
- * (流式场景改走原流式请求);调了 web_search 就逐个执行 Tavily 搜索(整轮实际
+ * (流式场景改走原流式请求);调了 web_search 就逐个执行搜索(整轮实际
  * 搜索封顶 MAX_WEB_SEARCH_CALLS_PER_ROUND 次,超出的调用回上限提示),把
  * assistant(tool_calls) + 每调用一条 tool(结果)追加后发第 2 次请求生成最终
  * 回答(不再带 tools)。最终回答若以 DSML 文本追加搜索,同样执行一轮追加搜索。
@@ -304,7 +320,7 @@ export async function chatWithWebSearchTool(
     options: CompletionOptions,
     onStream: StreamHandler | null,
     settings: AppSettings,
-    tavilyApiKey: string,
+    searchKeys: WebSearchKeys,
     guard?: GenerationRoundGuard,
 ): Promise<string> {
     const session = createSearchSession();
@@ -314,7 +330,7 @@ export async function chatWithWebSearchTool(
         // 模型没调工具:非流式首轮结果即最终回答;流式场景改走原流式请求
         // (流式回答仍经 produceAnswer 做 DSML 提取/清除与追加搜索)
         if (onStream) {
-            const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey, true, true, guard);
+            const { text } = await produceAnswer(client, options, onStream, settings, session, searchKeys, true, true, guard);
             return finalizeAnswer(text, session);
         }
         if (isLengthStopReason(first.stopReason)) {
@@ -334,7 +350,7 @@ export async function chatWithWebSearchTool(
                     null,
                     settings,
                     session,
-                    tavilyApiKey,
+                    searchKeys,
                     false,
                     false,
                 );
@@ -347,11 +363,11 @@ export async function chatWithWebSearchTool(
         return finalizeAnswer(first.text, session);
     }
 
-    const toolContents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
+    const toolContents = await executeSearchCalls(session, searchCalls, searchKeys, options.signal);
     if (session.executed > 0 && session.failed === session.executed) {
         // 实际执行的搜索全部失败:降级为普通回答(收尾时 finalizeAnswer 附失败注记;
         // 若降级回答里又检出 DSML 调用并搜成功,则改为附信息源清单)
-        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey, true, true, guard);
+        const { text } = await produceAnswer(client, options, onStream, settings, session, searchKeys, true, true, guard);
         return finalizeAnswer(text, session);
     }
     const toolMessages: Message[] = [
@@ -368,7 +384,7 @@ export async function chatWithWebSearchTool(
         onStream,
         settings,
         session,
-        tavilyApiKey,
+        searchKeys,
         true,
         true,
         guard,
@@ -380,35 +396,57 @@ export async function chatWithWebSearchTool(
 export const FORCED_SEARCH_TOOL_CALL_ID = 'call_forced_search';
 
 /**
- * 强制联网搜索一轮聊天(/search 命令走这里,模型没得选):
- * 先执行一次 Tavily 搜索(计入整轮上限,占 1 次),把一组合成的
+ * 强制联网搜索一轮聊天(/search、/exa、/tavily 命令走这里,模型没得选):
+ * 先执行一次搜索(计入整轮上限,占 1 次),把一组合成的
  * assistant(tool_calls: web_search{query}) + tool(搜索结果)作为真实工具交换
  * 追加到消息末尾,再发一次不带 tools 的请求(流式场景走流式)让模型基于结果
  * 写最终回答。模型若对已注入结果不满足、在补全里以 DSML 文本追加搜索,
  * produceAnswer 会检出并真正执行(受整轮上限约束)后再补一轮。文末信息源
  * 清单由 finalizeAnswer 确定性追加;强制搜索失败时降级为普通回答 +
  * 末尾 WEB_SEARCH_FAILED_NOTE 注记。
+ * preference='auto'(/search)时走双引擎路由 + 故障转移;指定单个引擎
+ * (/exa、/tavily)时整轮只用该引擎、不转移,失败注记后若另一引擎可用
+ * 再附一句改用提示。
  */
 export async function chatWithForcedWebSearch(
     client: LLMClient,
     options: CompletionOptions,
     onStream: StreamHandler | null,
     settings: AppSettings,
-    tavilyApiKey: string,
+    searchKeys: WebSearchKeys,
     query: string,
     guard?: GenerationRoundGuard,
+    preference: SearchEnginePreference = 'auto',
 ): Promise<string> {
     const session = createSearchSession();
     session.executed++;
     let result: string;
     try {
-        const searched = await searchTavilyWithSources(query, tavilyApiKey, fetch, options.signal);
+        const searched = await searchWebWithSources(query, searchKeys, { preference, signal: options.signal });
         result = searched.text;
         session.sources.push(...searched.sources);
     } catch {
         session.failed++;
-        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey, true, true, guard);
-        return finalizeAnswer(text, session);
+        const { text } = await produceAnswer(
+            client,
+            options,
+            onStream,
+            settings,
+            session,
+            searchKeys,
+            true,
+            true,
+            guard,
+            preference,
+        );
+        const finalized = finalizeAnswer(text, session);
+        if (preference !== 'auto' && finalized.includes(WEB_SEARCH_FAILED_NOTE)) {
+            const other: SearchEngine = preference === 'exa' ? 'tavily' : 'exa';
+            if (isEngineAvailable(other, searchKeys)) {
+                return finalized + FORCED_ENGINE_FAILURE_HINTS[preference];
+            }
+        }
+        return finalized;
     }
     const call: ToolCall = {
         id: FORCED_SEARCH_TOOL_CALL_ID,
@@ -425,10 +463,11 @@ export async function chatWithForcedWebSearch(
         onStream,
         settings,
         session,
-        tavilyApiKey,
+        searchKeys,
         true,
         true,
         guard,
+        preference,
     );
     return finalizeAnswer(text, session);
 }
@@ -472,9 +511,17 @@ export function createChatAgent(
     settings: AppSettings,
 ): ChatAgent {
     const client = createClient(protocol, clientConfig(provider, settings));
-    // 仅 chat-completions 且配置了 TAVILY_API_KEY 时启用 web_search 工具循环与强制搜索;
-    // 未配置 Key 时行为与原来完全一致。
-    const tavilyApiKey = protocol === 'chat-completions' ? ENV.TAVILY_API_KEY : undefined;
+    // 仅 chat-completions 且至少配置了一个引擎 Key(TAVILY_API_KEY / EXA_API_KEY)
+    // 时启用 web_search 工具循环与强制搜索;两个 Key 都未配置时行为与原来完全一致。
+    // 双引擎都在时由 searchWebWithSources 内部按查询信号自动路由 + 故障转移。
+    const searchKeys: WebSearchKeys =
+        protocol === 'chat-completions'
+            ? {
+                  ...(ENV.TAVILY_API_KEY ? { tavily: ENV.TAVILY_API_KEY } : {}),
+                  ...(ENV.EXA_API_KEY ? { exa: ENV.EXA_API_KEY } : {}),
+              }
+            : {};
+    const searchEnabled = !!searchKeys.tavily || !!searchKeys.exa;
     const makeOptions = (messages: Message[], signal?: AbortSignal): CompletionOptions => {
         const extra = provider.extraParams ?? {};
         return {
@@ -495,8 +542,8 @@ export function createChatAgent(
             const { signal, clear } = chatAbortSignal(settings);
             const options = makeOptions(messages, signal);
             try {
-                if (tavilyApiKey) {
-                    return await chatWithWebSearchTool(client, options, onStream, settings, tavilyApiKey, guard);
+                if (searchEnabled) {
+                    return await chatWithWebSearchTool(client, options, onStream, settings, searchKeys, guard);
                 }
                 if (onStream) {
                     // 无工具路径不做续写,但长度截断/流停滞至少要标注,不静默交付半截回答
@@ -528,13 +575,14 @@ export function createChatAgent(
                 clear();
             }
         },
-        ...(tavilyApiKey
+        ...(searchEnabled
             ? {
                   chatForcedSearch: async (
                       messages: Message[],
                       onStream: StreamHandler | null,
                       query: string,
                       guard?: GenerationRoundGuard,
+                      preference: SearchEnginePreference = 'auto',
                   ): Promise<string> => {
                       const { signal, clear } = chatAbortSignal(settings);
                       try {
@@ -543,9 +591,10 @@ export function createChatAgent(
                               makeOptions(messages, signal),
                               onStream,
                               settings,
-                              tavilyApiKey,
+                              searchKeys,
                               query,
                               guard,
+                              preference,
                           );
                       } finally {
                           clear();

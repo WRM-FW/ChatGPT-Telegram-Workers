@@ -1,4 +1,5 @@
 import type { Message, Part } from '@chatgpt-telegram-workers/ai';
+import type { SearchEnginePreference } from './web-search';
 
 export type { Message, Part };
 
@@ -41,6 +42,7 @@ export interface ChatAgent extends AgentBase {
         onStream: StreamHandler | null,
         query: string,
         guard?: GenerationRoundGuard,
+        preference?: SearchEnginePreference,
     ) => Promise<string>;
 }
 

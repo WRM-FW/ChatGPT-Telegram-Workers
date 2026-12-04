@@ -15,6 +15,8 @@ export default {
             models: '切换对话模型',
             admin: '打开管理后台 (Mini App)',
             search: '联网搜索并回答问题, 命令完整格式为 `/search 问题`, 例如`/search 今天北京的天气`',
+            exa: '只用 Exa 联网搜索并回答问题, 命令完整格式为 `/exa 问题`, 例如`/exa 检索增强生成的原理是什么`',
+            tavily: '只用 Tavily 联网搜索并回答问题, 命令完整格式为 `/tavily 问题`, 例如`/tavily 今天北京的天气`',
         },
         new: { new_chat_start: '新的对话已经开始' },
     },

@@ -1,6 +1,7 @@
 import type { Message } from '@chatgpt-telegram-workers/ai';
 import type { AppConfig } from '@chatgpt-telegram-workers/config';
 import type { ChatAgent, GenerationRoundGuard, HistoryModifier, StreamHandler } from './types';
+import type { SearchEnginePreference } from './web-search';
 import { ENV } from '@chatgpt-telegram-workers/config';
 
 function textOf(message: Message): string {
@@ -84,6 +85,7 @@ export async function requestCompletionsFromLLM(
     onStream: StreamHandler | null,
     forcedSearchQuery?: string | null,
     guard?: GenerationRoundGuard,
+    forcedSearchPreference: SearchEnginePreference = 'auto',
 ): Promise<string> {
     if (!historyKey) {
         throw new Error('History key not found');
@@ -104,7 +106,7 @@ export async function requestCompletionsFromLLM(
     const messages = [...history, message];
     const text =
         forcedSearchQuery && agent.chatForcedSearch
-            ? await agent.chatForcedSearch(messages, onStream, forcedSearchQuery, guard)
+            ? await agent.chatForcedSearch(messages, onStream, forcedSearchQuery, guard, forcedSearchPreference)
             : await agent.chat(messages, onStream, guard);
     if (!historyDisabled) {
         const stored = historyImagePlaceholder ? stripImages(message, historyImagePlaceholder) : message;
