@@ -29,12 +29,34 @@ const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
  * 最终答案的投递:先按富文本发送;失败(典型是流式编辑过多触发 429)时按
  * Telegram 建议等待后以纯文本重试。仅对单条消息(<=4096)重试——单条编辑
  * 是幂等的,不会像多段发送那样在重试时产生重复片段。
+ * 整体仍失败(或投递过程抛错,如单请求超时后的异常穿透)时,再兜底一次
+ * 纯文本单发最新全文(超过单条上限则截断到上限内):sender 跟踪的是占位
+ * 消息,单发是编辑它、不会与已发出的片段重复刷屏;这是答案到达用户的
+ * 最后机会,绝不让一次投递故障把整轮回答丢掉。所有失败都留日志。
  */
 async function sendFinalAnswer(sender: MessageSender, answer: string): Promise<Response> {
-    let resp = await sender.sendRichText(answer);
-    for (let attempt = 0; attempt < 2 && !resp.ok && answer.length <= TELEGRAM_MESSAGE_LIMIT; attempt++) {
-        await sleep(await retryDelayMs(resp));
-        resp = await sender.sendPlainText(answer);
+    let resp: Response | null = null;
+    try {
+        resp = await sender.sendRichText(answer);
+        for (let attempt = 0; attempt < 2 && !resp.ok && answer.length <= TELEGRAM_MESSAGE_LIMIT; attempt++) {
+            await sleep(await retryDelayMs(resp));
+            resp = await sender.sendPlainText(answer);
+        }
+    } catch (e) {
+        console.error('[chat] final answer delivery threw, falling back to plain text', e);
+    }
+    if (!resp || !resp.ok) {
+        console.error(
+            `[chat] final answer delivery not ok (status ${resp?.status ?? 'threw'}), trying plain-text fallback`,
+        );
+        try {
+            const fallbackText =
+                answer.length > TELEGRAM_MESSAGE_LIMIT ? answer.slice(0, TELEGRAM_MESSAGE_LIMIT) : answer;
+            resp = await sender.sendPlainText(fallbackText);
+        } catch (e) {
+            console.error('[chat] final answer fallback delivery threw', e);
+            resp ??= new Response('final delivery failed', { status: 502 });
+        }
     }
     if (!resp.ok) {
         // 最终投递失败绝不静默:留日志供 Observability 排查(多段投递的逐段

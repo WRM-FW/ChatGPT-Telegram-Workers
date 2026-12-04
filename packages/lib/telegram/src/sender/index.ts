@@ -209,10 +209,16 @@ export class MessageSender {
         const limit = TELEGRAM_MESSAGE_LIMIT;
         if (message.length <= limit) {
             // 原始消息长度小于限制，直接使用当前parse_mode发送
-            const resp = await this.sendMessage(this.renderMessage(context.parse_mode, message), chatContext);
-            if (resp.status === 200 || (await isNotModifiedError(resp))) {
-                // 发送成功(或内容未变化、视为已送达)，直接返回
-                return resp;
+            try {
+                const resp = await this.sendMessage(this.renderMessage(context.parse_mode, message), chatContext);
+                if (resp.status === 200 || (await isNotModifiedError(resp))) {
+                    // 发送成功(或内容未变化、视为已送达)，直接返回
+                    return resp;
+                }
+            } catch (e) {
+                // 直发抛错(典型是单请求超时后的 TimeoutError)不许穿透:
+                // 落到下方分段路径按逐段重试处理,让超时成为可重试的普通失败
+                console.error('[telegram] direct send threw, falling back to chunked delivery', e);
             }
         }
         // 拆分消息后可能导致markdown格式错乱，所以采用纯文本模式发送,不使用任何parse_mode

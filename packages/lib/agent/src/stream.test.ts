@@ -63,3 +63,61 @@ describe('consumeTextStream inactivity watchdog', () => {
         expect(text).toBe('中断前的内容'.repeat(10));
     });
 });
+
+describe('consumeTextStream onStream callback watchdog', () => {
+    it('skips a display update whose callback hangs and still delivers the full text', async () => {
+        async function* normal(): AsyncGenerator<string> {
+            yield '第一段内容'.repeat(10);
+            yield '第二段内容'.repeat(10);
+            yield '第三段内容'.repeat(10);
+        }
+        // 回调永远不 settle(Telegram 编辑请求挂死时的等价形态)
+        const onStream = vi.fn((_text: string) => new Promise<void>(() => {}));
+        const onInactivityTimeout = vi.fn();
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const started = Date.now();
+        try {
+            const text = await consumeTextStream(normal(), onStream, 0, {
+                inactivityTimeoutMs: 50,
+                onInactivityTimeout,
+            });
+            // 全文完整返回:展示层挂死没有中止生成,也没有按流停滞误报
+            expect(text).toBe(`${'第一段内容'.repeat(10)}${'第二段内容'.repeat(10)}${'第三段内容'.repeat(10)}`);
+            expect(onInactivityTimeout).not.toHaveBeenCalled();
+            // 每次展示都被尝试过(挂死的是回调,不是消费循环)
+            expect(onStream.mock.calls.length).toBeGreaterThanOrEqual(2);
+            expect(errorSpy.mock.calls.flat().join(' ')).toContain('onStream callback did not settle');
+            // 总耗时在「每轮一个截止」的量级内,而不是无限等下去
+            expect(Date.now() - started).toBeLessThan(5000);
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
+
+    it('recovers within the same round when only the first callback hangs', async () => {
+        async function* normal(): AsyncGenerator<string> {
+            yield '第一段内容'.repeat(10);
+            yield '第二段内容'.repeat(10);
+        }
+        const delivered: string[] = [];
+        let calls = 0;
+        const onStream = vi.fn((text: string) => {
+            calls++;
+            if (calls === 1) {
+                return new Promise<void>(() => {});
+            }
+            delivered.push(text);
+            return Promise.resolve();
+        });
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            const text = await consumeTextStream(normal(), onStream, 0, { inactivityTimeoutMs: 50 });
+            expect(text).toBe(`${'第一段内容'.repeat(10)}${'第二段内容'.repeat(10)}`);
+            // 第一次编辑被跳过后,后续编辑照常送达,展示没有整轮报废
+            expect(delivered.length).toBeGreaterThanOrEqual(1);
+            expect(delivered.at(-1)).toContain('第二段内容');
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
+});

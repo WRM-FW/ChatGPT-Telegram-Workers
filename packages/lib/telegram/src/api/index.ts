@@ -1,6 +1,21 @@
 import type * as Telegram from 'telegram-bot-api-types';
 import { DEFAULT_API_DOMAIN, getTelegramConfig } from '../transport';
 
+/**
+ * 单个 Telegram API 请求的超时(毫秒)。此前所有 Telegram fetch 没有任何
+ * signal:api.telegram.org 或中间代理把连接挂住(不响应也不断开)时,请求
+ * 永久悬挂——流式编辑的一次 editMessageText 停滞就能把整轮对话冻死,
+ * LLM 侧的超时与流看门狗都管不到这一层。20 秒量级:正常 Telegram 请求
+ * 亚秒级完成,20 秒足够吸收网络抖动与代理排队,又远小于整轮 300 秒总
+ * 超时,超时后按普通请求失败抛出,由发送层的既有重试逻辑接住。
+ */
+export const TELEGRAM_API_REQUEST_TIMEOUT_MS = 20_000;
+
+function requestSignal(): AbortSignal {
+    const timeoutMs = getTelegramConfig().apiRequestTimeoutMs ?? TELEGRAM_API_REQUEST_TIMEOUT_MS;
+    return AbortSignal.timeout(timeoutMs);
+}
+
 class APIClientBase {
     readonly token: string;
     readonly baseURL: string;
@@ -24,6 +39,7 @@ class APIClientBase {
                 'Content-Type': 'application/json',
             },
             body: JSON.stringify(params),
+            signal: requestSignal(),
         });
     }
 
@@ -44,6 +60,7 @@ class APIClientBase {
         return fetch(this.uri(method), {
             method: 'POST',
             body: formData,
+            signal: requestSignal(),
         });
     }
 

@@ -20,6 +20,39 @@ export interface ConsumeStreamOptions {
 }
 
 /**
+ * 执行一次 onStream 展示回调,并用无活动截止给这次等待封顶。
+ * 此前回调是同步 await 的:core 的流式回调内部 await 着 Telegram 编辑
+ * 请求,而看门狗只竞速 iterator.next(),回调 await 期间根本不计时——
+ * 一次 editMessageText 停滞(连接挂住)就能把整轮永久冻死,流看门狗、
+ * LLM 总超时都救不回(2026-12-04 13:46 实测卡死即此形态)。
+ * 超时后的处理选择「跳过本次编辑、继续消费」而不是按流停滞中止:
+ * onStream 只是展示层,挂死不该中止生成本身——若按停滞处理,上层会
+ * 误判回答没写完而触发续写轮;全文最终由收尾投递独立落上。被跳过的
+ * 回调挂 catch 防未处理 rejection,其底层 Telegram 请求另有单请求
+ * 超时兜底,不会永久悬挂。回调在截止内抛错则照旧向上抛(保持原有
+ * 错误语义);看门狗未启用(<=0)时退化为普通 await。
+ */
+async function emitWithWatchdog(onStream: StreamHandler, payload: string, timeoutMs: number): Promise<void> {
+    const emitPromise = (async () => onStream(payload))();
+    if (timeoutMs <= 0) {
+        await emitPromise;
+        return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<null>(resolve => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    const raced = await Promise.race([emitPromise.then(() => true as const), timeoutPromise]);
+    clearTimeout(timer);
+    if (raced === null) {
+        emitPromise.catch(() => {});
+        console.error(
+            `[stream] onStream callback did not settle within ${timeoutMs}ms; skipping this display update and continuing`,
+        );
+    }
+}
+
+/**
  * 消费文本增量流,返回完整文本。onStream 收到的是"当前累计文本 + 省略号",
  * minIntervalMs 限制两次回调的最小间隔(0 表示不限制)。
  * 超时中断(AbortError)保留已生成的部分静默返回;其它错误保留部分并附加错误信息。
@@ -77,7 +110,7 @@ export async function consumeTextStream(
             }
             emitted = text.length;
             lastEmitAt = now;
-            await onStream(`${text}\n...`);
+            await emitWithWatchdog(onStream, `${text}\n...`, inactivityTimeoutMs);
         }
     } catch (e) {
         // 超时/主动中断不是内容错误,不要写入历史

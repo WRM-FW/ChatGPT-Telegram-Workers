@@ -108,7 +108,14 @@ export async function requestCompletionsFromLLM(
     if (!historyDisabled) {
         const stored = historyImagePlaceholder ? stripImages(message, historyImagePlaceholder) : message;
         const next: Message[] = [...history, stored, { role: 'assistant', content: text }];
-        await ENV.DATABASE.put(historyKey, JSON.stringify(next)).catch(console.error);
+        // 历史写回移出关键路径:不在此 await。KV put 一旦挂起(连接悬挂时
+        // put 可能永不 settle),await 会把已生成的答案堵死在投递之前——
+        // 用户收不到回答、流式占位永久残留。此处只启动写回便返回答案,
+        // put 与调用方随后的答案投递在同一 invocation 内并发进行;本项目
+        // 没有 waitUntil/ExecutionContext 管道可借,历史本就是尽力而为
+        // (失败原先也是 catch 后吞掉),put 失败/被运行时回收只影响这一轮
+        // 历史,不影响用户收到答案。
+        void ENV.DATABASE.put(historyKey, JSON.stringify(next)).catch(console.error);
     }
     return text;
 }
