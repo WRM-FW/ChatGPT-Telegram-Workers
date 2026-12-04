@@ -1,7 +1,7 @@
 import type * as Telegram from 'telegram-bot-api-types';
 import type { TelegramBotAPI } from '../api';
 import { createTelegramBotAPI } from '../api';
-import { getTelegramConfig } from '../transport';
+import { formatError, getTelegramConfig } from '../transport';
 
 export const DEFAULT_PARSE_MODE = 'Markdown';
 
@@ -59,6 +59,19 @@ async function isNotModifiedError(resp: Response): Promise<boolean> {
 
 /** 单个片段失败后的最大重试次数(不含首次发送) */
 const CHUNK_MAX_RETRIES = 2;
+
+/**
+ * 合成失败响应的标记头:本次投递的每一次尝试都在网络层抛错(fetch
+ * reject/超时),从未收到任何 HTTP 响应。与「收到了 Response 但状态
+ * 失败」(429/400/500 等 Response 层失败)区分开,供上层做流式编辑
+ * 熔断等判断——前者重试无意义,后者按 Telegram 语义处理即可。
+ */
+export const NETWORK_DELIVERY_ERROR_HEADER = 'X-Telegram-Delivery-Error';
+
+/** 该响应是否为「全程网络层抛错、从未收到 HTTP 响应」的合成失败 */
+export function isNetworkDeliveryFailure(resp: Response): boolean {
+    return resp.headers.get(NETWORK_DELIVERY_ERROR_HEADER) === 'network';
+}
 
 const sleepMs = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -218,7 +231,9 @@ export class MessageSender {
             } catch (e) {
                 // 直发抛错(典型是单请求超时后的 TimeoutError)不许穿透:
                 // 落到下方分段路径按逐段重试处理,让超时成为可重试的普通失败
-                console.error('[telegram] direct send threw, falling back to chunked delivery', e);
+                console.error(
+                    `[telegram] direct send threw, falling back to chunked delivery: ${formatError(e)}`,
+                );
             }
         }
         // 拆分消息后可能导致markdown格式错乱，所以采用纯文本模式发送,不使用任何parse_mode
@@ -244,7 +259,9 @@ export class MessageSender {
                 try {
                     chunkResponse = await this.sendMessage(chunks[i], chatContext);
                 } catch (e) {
-                    console.error(`[telegram] message chunk ${i + 1}/${chunks.length} attempt ${attempt + 1} threw`, e);
+                    console.error(
+                        `[telegram] message chunk ${i + 1}/${chunks.length} attempt ${attempt + 1} threw: ${formatError(e)}`,
+                    );
                     chunkResponse = null;
                     continue;
                 }
@@ -270,11 +287,18 @@ export class MessageSender {
             console.error(
                 `[telegram] long message delivered with missing chunks: ${failedChunks.map(i => i + 1).join(',')} of ${chunks.length}`,
             );
-            // 有缺失段时把失败状态交回上层,让调用方知道这次投递不完整;
-            // 全部片段都抛错、没有任何响应时合成一个 502
-            return (
-                firstFailureResponse ?? lastMessageResponse ?? new Response('chunk delivery failed', { status: 502 })
-            );
+            // 有缺失段时把失败状态交回上层,让调用方知道这次投递不完整
+            if (firstFailureResponse) {
+                return firstFailureResponse;
+            }
+            if (lastMessageResponse) {
+                return lastMessageResponse;
+            }
+            // 全部片段都抛错、从未收到任何 HTTP 响应:合成一个带网络层
+            // 失败标记的 502,让上层能把它和 Response 层失败区分开
+            const resp = new Response('chunk delivery failed', { status: 502 });
+            resp.headers.set(NETWORK_DELIVERY_ERROR_HEADER, 'network');
+            return resp;
         }
         return lastMessageResponse as Response;
     }

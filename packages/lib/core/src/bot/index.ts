@@ -11,6 +11,7 @@ export {
     createTelegramBotAPI,
     DEFAULT_API_DOMAIN,
     DEFAULT_PARSE_MODE,
+    formatError,
     getTelegramConfig,
     MessageSender,
     Update2MessageHandler,

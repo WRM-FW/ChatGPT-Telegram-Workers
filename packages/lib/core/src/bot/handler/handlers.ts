@@ -5,7 +5,7 @@ import type { WorkerContext } from '../context';
 import type { MessageHandler, UpdateHandler } from './types';
 import { loadChatLLM, loadImageGen } from '@chatgpt-telegram-workers/agent';
 import { ENV } from '@chatgpt-telegram-workers/config';
-import { createTelegramBotAPI, MessageSender } from '@chatgpt-telegram-workers/telegram';
+import { createTelegramBotAPI, formatError, MessageSender } from '@chatgpt-telegram-workers/telegram';
 import { isGroupChat } from '../auth';
 import { loadChatRoleWithContext } from '../command/auth';
 import { chatWithMessage, extractUserMessageItem } from '../chat';
@@ -382,28 +382,59 @@ export function modelKeyboard(
     return { inline_keyboard };
 }
 
+/**
+ * 旧消息去重(safeMode):检查与标记分离。
+ * - handle 只做检查:已标记过的 message_id 抛错忽略,其余一律放行,
+ *   不写任何标记;
+ * - markProcessed 由 Update2MessageHandler 的完成钩子在整条消息链
+ *   无抛错处理完成后调用,这时才把 message_id 写入已处理列表。
+ * 此前是处理前就先标记:首次处理被平台 canceled/中断后,Telegram
+ * 重发同一条消息会被当成旧消息吞掉、永不重试(2026-12-04 实测)。
+ * 现在首次处理未完成(抛错/被中断)时不落标记,重发会被放行重新
+ * 处理;已成功处理过的重发仍被忽略。
+ */
 export class OldMessageFilter implements MessageHandler {
+    private async readIdList(context: WorkerContext): Promise<number[]> {
+        try {
+            const raw = await ENV.DATABASE.get(context.SHARE_CONTEXT.lastMessageKey).catch(() => '[]');
+            return JSON.parse(raw ?? '[]') || [];
+        } catch (e) {
+            console.error(`[handler] failed to read processed message ids: ${formatError(e)}`);
+            return [];
+        }
+    }
+
     handle = async (message: Telegram.Message, context: WorkerContext): Promise<Response | null> => {
         if (!ENV.CONFIG.settings.safeMode) {
             return null;
         }
-        let idList = [];
-        try {
-            idList = JSON.parse(await ENV.DATABASE.get(context.SHARE_CONTEXT.lastMessageKey).catch(() => '[]')) || [];
-        } catch (e) {
-            console.error(e);
-        }
-        // 保存最近的100条消息，如果存在则忽略，如果不存在则保存
+        const idList = await this.readIdList(context);
         if (idList.includes(message.message_id)) {
             throw new Error('Ignore old message');
-        } else {
+        }
+        return null;
+    };
+
+    /** 整条消息链成功处理完成后调用:把 message_id 落入已处理列表(最近 100 条) */
+    markProcessed = async (message: Telegram.Message, context: WorkerContext): Promise<void> => {
+        if (!ENV.CONFIG.settings.safeMode) {
+            return;
+        }
+        try {
+            const idList = await this.readIdList(context);
+            if (idList.includes(message.message_id)) {
+                return;
+            }
             idList.push(message.message_id);
             if (idList.length > 100) {
                 idList.shift();
             }
             await ENV.DATABASE.put(context.SHARE_CONTEXT.lastMessageKey, JSON.stringify(idList));
+        } catch (e) {
+            // 标记失败只记日志:处理结果已经产生,不能因落标记失败反噬整轮;
+            // 代价是同一消息可能被重发时再处理一次,优于吞掉重发
+            console.error(`[handler] failed to mark message as processed: ${formatError(e)}`);
         }
-        return null;
     };
 }
 

@@ -1,7 +1,12 @@
 import type * as Telegram from 'telegram-bot-api-types';
 import { describe, expect, it, vi } from 'vitest';
 import { ENV } from '@chatgpt-telegram-workers/config';
-import { configureTelegram, MessageSender, splitMessageText } from '@chatgpt-telegram-workers/telegram';
+import {
+    configureTelegram,
+    isNetworkDeliveryFailure,
+    MessageSender,
+    splitMessageText,
+} from '@chatgpt-telegram-workers/telegram';
 import { handleUpdate } from '../handler/index';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -526,4 +531,34 @@ describe('Telegram request timeout hardening', () => {
             errorSpy.mockRestore();
         }
     }, 30_000);
+});
+
+describe('Telegram error logging', () => {
+    it('logs the error name, message and cause for network-level send failures', async () => {
+        configureTelegram({ apiDomain: 'https://api.telegram.org', defaultParseMode: 'Markdown', renderMessage: null });
+        const failure = Object.assign(new TypeError('telegram socket exploded'), {
+            cause: new Error('read ECONNRESET'),
+        });
+        globalThis.fetch = (async () => {
+            throw failure;
+        }) as any;
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const sender = MessageSender.fromMessage('123:ABC', TEST_MESSAGE);
+        sender.update({ message_id: 42 });
+        try {
+            const resp = await sender.sendPlainText('短文本');
+            // 全部尝试都在网络层抛错:合成 502 且带网络层失败标记
+            expect(resp.status).toBe(502);
+            expect(isNetworkDeliveryFailure(resp)).toBe(true);
+            const logged = errorSpy.mock.calls.map(args => args.join(' ')).join('\n');
+            // 日志字符串本身必须带错误名/消息/cause:此前只打错误对象,
+            // Observability 只留下堆栈,14:07 那次 reject 的原因无从查起
+            expect(logged).toContain('[telegram] direct send threw, falling back to chunked delivery');
+            expect(logged).toContain('TypeError: telegram socket exploded');
+            expect(logged).toContain('read ECONNRESET');
+            expect(logged).toContain('attempt 1 threw: TypeError: telegram socket exploded');
+        } finally {
+            errorSpy.mockRestore();
+        }
+    });
 });

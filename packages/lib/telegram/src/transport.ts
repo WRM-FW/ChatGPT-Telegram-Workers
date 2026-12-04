@@ -34,3 +34,22 @@ export function configureTelegram(config: TelegramTransportConfig): void {
 export function getTelegramConfig(): TelegramTransportConfig {
     return transportConfig;
 }
+
+/**
+ * 把任意抛出的错误格式化为 `Name: message`,有 cause 时递归附上。
+ * 此前发送层各 catch 只把错误对象作为第二个参数打给 console.error,
+ * Workers Observability 只留下了堆栈、没有错误名与消息——2026-12-04
+ * 14:07 那次 fetch 即时 reject 的具体原因因此无从查起。所有与 Telegram
+ * 投递相关的 catch 都应把本函数的输出拼进日志字符串本身。
+ */
+export function formatError(e: unknown, depth = 0): string {
+    if (e instanceof Error) {
+        const base = `${e.name}: ${e.message}`;
+        const cause = (e as { cause?: unknown }).cause;
+        if (cause !== undefined && depth < 3) {
+            return `${base} (cause: ${formatError(cause, depth + 1)})`;
+        }
+        return base;
+    }
+    return String(e);
+}

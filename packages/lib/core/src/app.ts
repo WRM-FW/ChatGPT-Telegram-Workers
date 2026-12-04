@@ -2,7 +2,7 @@ import type * as Telegram from 'telegram-bot-api-types';
 import { ENV } from '@chatgpt-telegram-workers/config';
 import { PAGE_HTML } from '@chatgpt-telegram-workers/web';
 import { createAdminMethods, requireAuth } from './admin';
-import { commandsBindScope, commandsDocument, configureTelegram, createTelegramBotAPI, handleUpdate } from './bot';
+import { commandsBindScope, commandsDocument, configureTelegram, createTelegramBotAPI, formatError, handleUpdate } from './bot';
 import { createRpcHandler, type RpcMethods } from './rpc';
 
 const DOCS_URL = 'https://github.com/TBXark/ChatGPT-Telegram-Workers/tree/master/doc';
@@ -27,7 +27,16 @@ export interface AppOptions {
 
 /** fetch 兼容的应用对象:可直接作为 Workers 默认导出,也可交给 node-server 的 serve。 */
 export interface App {
-    fetch(request: Request, env?: unknown): Promise<Response>;
+    fetch(request: Request, env?: unknown, ctx?: ExecutionContextLike): Promise<Response>;
+}
+
+/**
+ * Cloudflare Workers ExecutionContext 的结构子集:core 只需要 waitUntil
+ * 把 webhook 处理放到后台。用结构类型而非平台类型,保证 core 在
+ * Node/Vercel 等无此概念的宿主上照常编译与运行(不传 ctx 即同步处理)。
+ */
+export interface ExecutionContextLike {
+    waitUntil(promise: Promise<unknown>): void;
 }
 
 function errorToString(e: Error | any): string {
@@ -124,7 +133,7 @@ async function bindWebHook(domain: string): Promise<unknown> {
     };
 }
 
-async function telegramWebhook(request: Request, token: string): Promise<Response> {
+async function telegramWebhook(request: Request, token: string, ctx?: ExecutionContextLike): Promise<Response> {
     try {
         // 配置了 secret_token 时校验请求头,拒绝伪造的更新
         if (ENV.TELEGRAM_SECRET_TOKEN) {
@@ -134,6 +143,27 @@ async function telegramWebhook(request: Request, token: string): Promise<Respons
             }
         }
         const body = (await request.json()) as Telegram.Update;
+        if (ctx) {
+            // 先回 200、处理放后台:Telegram 对 webhook 响应有等待上限,
+            // 此前处理完才回 200,长回答(流式+搜索+投递重试)超过约
+            // 60 秒就被平台 canceled,处理成果与响应一起作废(2026-12-04
+            // 14:07 实测)。回了 200 后 Telegram 不再因处理慢而取消/重发,
+            // 后台执行由 waitUntil 保活。后台没有响应通道,失败只能靠
+            // 日志留痕:handleUpdate 内部已把中间件异常收敛为 500 响应,
+            // 这里把其内容打出来;真正抛出的异常单独记一条。
+            const background = (async () => {
+                const resp = await handleUpdate(token, body);
+                if (resp && resp.status >= 400) {
+                    const detail = await resp.text().catch(() => '');
+                    console.error(`[webhook] background update handling failed with status ${resp.status}: ${detail}`);
+                }
+            })().catch(e => {
+                console.error(`[webhook] background update handling threw: ${formatError(e)}`);
+            });
+            ctx.waitUntil(background);
+            return new Response('OK', { status: 200 });
+        }
+        // 无 ctx 的宿主(测试/本地/Node):回退为同步处理完再回 200
         return makeResponse200(await handleUpdate(token, body));
     } catch (e) {
         console.error(e);
@@ -142,10 +172,10 @@ async function telegramWebhook(request: Request, token: string): Promise<Respons
 }
 
 /** 用 API_GUARD 处理 Telegram 回调 */
-async function telegramSafeHook(request: Request, token: string): Promise<Response> {
+async function telegramSafeHook(request: Request, token: string, ctx?: ExecutionContextLike): Promise<Response> {
     try {
         if (ENV.API_GUARD === undefined || ENV.API_GUARD === null) {
-            return telegramWebhook(request, token);
+            return telegramWebhook(request, token, ctx);
         }
         console.log('API_GUARD is enabled');
         const url = new URL(request.url);
@@ -218,7 +248,7 @@ export function createApp(options: AppOptions = {}): App {
     }
 
     return {
-        async fetch(request: Request, env?: unknown): Promise<Response> {
+        async fetch(request: Request, env?: unknown, ctx?: ExecutionContextLike): Promise<Response> {
             await setup(env);
             const { pathname } = new URL(request.url);
 
@@ -235,7 +265,9 @@ export function createApp(options: AppOptions = {}): App {
                 }
                 const hook = matchTelegramHook(pathname);
                 if (hook) {
-                    return hook.safe ? telegramSafeHook(request, hook.token) : telegramWebhook(request, hook.token);
+                    return hook.safe
+                        ? telegramSafeHook(request, hook.token, ctx)
+                        : telegramWebhook(request, hook.token, ctx);
                 }
             }
 

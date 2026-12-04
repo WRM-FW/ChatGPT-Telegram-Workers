@@ -3,7 +3,13 @@ import type * as Telegram from 'telegram-bot-api-types';
 import type { WorkerContext } from '../context';
 import { loadChatLLM, requestCompletionsFromLLM } from '@chatgpt-telegram-workers/agent';
 import { ENV } from '@chatgpt-telegram-workers/config';
-import { createTelegramBotAPI, MessageSender, TELEGRAM_MESSAGE_LIMIT } from '@chatgpt-telegram-workers/telegram';
+import {
+    createTelegramBotAPI,
+    formatError,
+    isNetworkDeliveryFailure,
+    MessageSender,
+    TELEGRAM_MESSAGE_LIMIT,
+} from '@chatgpt-telegram-workers/telegram';
 
 /** 从失败响应里取 Telegram 建议的重试等待(毫秒):优先 Retry-After 头,其次 429 响应体 parameters.retry_after */
 async function retryDelayMs(resp: Response): Promise<number> {
@@ -43,7 +49,7 @@ async function sendFinalAnswer(sender: MessageSender, answer: string): Promise<R
             resp = await sender.sendPlainText(answer);
         }
     } catch (e) {
-        console.error('[chat] final answer delivery threw, falling back to plain text', e);
+        console.error(`[chat] final answer delivery threw, falling back to plain text: ${formatError(e)}`);
     }
     if (!resp || !resp.ok) {
         console.error(
@@ -54,7 +60,7 @@ async function sendFinalAnswer(sender: MessageSender, answer: string): Promise<R
                 answer.length > TELEGRAM_MESSAGE_LIMIT ? answer.slice(0, TELEGRAM_MESSAGE_LIMIT) : answer;
             resp = await sender.sendPlainText(fallbackText);
         } catch (e) {
-            console.error('[chat] final answer fallback delivery threw', e);
+            console.error(`[chat] final answer fallback delivery threw: ${formatError(e)}`);
             resp ??= new Response('final delivery failed', { status: 502 });
         }
     }
@@ -81,7 +87,7 @@ export async function chatWithMessage(
                 message_id: msg.result.message_id,
             });
         } catch (e) {
-            console.error(e);
+            console.error(`[chat] placeholder message send failed: ${formatError(e)}`);
         }
         const api = createTelegramBotAPI(context.SHARE_CONTEXT.botToken);
         setTimeout(
@@ -96,8 +102,19 @@ export async function chatWithMessage(
         );
         let onStream: StreamHandler | null = null;
         let nextEnableTime: number | null = null;
+        // 流式编辑熔断:某次编辑在网络层失败(fetch reject/超时,含 sender
+        // 内部重试后仍全程无 HTTP 响应的合成失败)后,本轮剩余流式编辑
+        // 全部跳过。此前不熔断时,编辑每新增 30 字就重跑一整轮「直发+
+        // 分段重试」的投递级联、失败被吞、生成端不知情,故障时空转
+        // 十几轮直到 webhook 被平台取消(2026-12-04 14:07 实测)。
+        // 熔断只停展示层编辑:生成与最终定稿投递不受影响、照常执行。
+        // Response 层失败(如 429 节流)不触发熔断,维持既有节流逻辑。
+        let streamEditBroken = false;
         if (ENV.CONFIG.settings.streamMode) {
             onStream = async (text: string): Promise<any> => {
+                if (streamEditBroken) {
+                    return;
+                }
                 try {
                     // 判断是否需要等待
                     if (nextEnableTime && nextEnableTime > Date.now()) {
@@ -111,6 +128,15 @@ export async function chatWithMessage(
                     const display =
                         text.length > TELEGRAM_MESSAGE_LIMIT ? text.slice(text.length - TELEGRAM_MESSAGE_LIMIT) : text;
                     const resp = await sender.sendPlainText(display);
+                    // 网络层全程抛错(从未收到 HTTP 响应):再编辑多少次
+                    // 都是同样的失败,熔断本轮剩余流式编辑(只记这一次日志)
+                    if (isNetworkDeliveryFailure(resp)) {
+                        streamEditBroken = true;
+                        console.error(
+                            '[chat] stream edit failed at network level, disabling remaining stream edits for this message',
+                        );
+                        return;
+                    }
                     // 判断429:Telegram 的 retry_after 在响应体 parameters 里(头里通常没有)
                     if (resp.status === 429) {
                         const delay = await retryDelayMs(resp);
@@ -125,7 +151,11 @@ export async function chatWithMessage(
                         });
                     }
                 } catch (e) {
-                    console.error(e);
+                    // 编辑本身抛错(fetch reject 类):同样熔断,只记这一次
+                    streamEditBroken = true;
+                    console.error(
+                        `[chat] stream edit threw, disabling remaining stream edits for this message: ${formatError(e)}`,
+                    );
                 }
             };
         }

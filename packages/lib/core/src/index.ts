@@ -1,5 +1,5 @@
 import { ENV } from '@chatgpt-telegram-workers/config';
-import { type App, createApp } from './app';
+import { type App, createApp, type ExecutionContextLike } from './app';
 
 export * from './app';
 export * from './bot';
@@ -16,10 +16,10 @@ let defaultApp: App | null = null;
  * 其它平台(仅需 web 逻辑时)可直接用 createApp() 自定义 onRequest。
  */
 export const Workers = {
-    async fetch(request: Request, env: any): Promise<Response> {
+    async fetch(request: Request, env: any, ctx?: ExecutionContextLike): Promise<Response> {
         if (!defaultApp) {
             defaultApp = createApp({ onRequest: e => ENV.merge((e as Record<string, any>) ?? {}) });
         }
-        return defaultApp.fetch(request, env);
+        return defaultApp.fetch(request, env, ctx);
     },
 };
