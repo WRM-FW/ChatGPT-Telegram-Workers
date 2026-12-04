@@ -33,4 +33,12 @@
     // validation. Cloudflare Workers Builds replaces it via the DEPLOY_KV_NAMESPACE_ID
     // build variable; CLI deploys replace it with a real id here.
     "kv_namespaces": [{ "binding": "DATABASE", "id": "local" }],
+
+    // Workers Observability (per-invocation logs in the dashboard). Declared here
+    // for the same reason as the AI binding above: deploys reconcile settings
+    // from this file, so enabling logs only in the dashboard is silently
+    // reverted by the next GitHub-triggered build.
+    "observability": {
+        "logs": { "enabled": true, "head_sampling_rate": 1, "invocation_logs": true },
+    },
 }
