@@ -387,6 +387,21 @@ describe('parseChatCompletionsSSE', () => {
             error: 'quota',
         });
     });
+
+    it('surfaces finish_reason as stopReason (previously dropped, hiding length truncation)', () => {
+        expect(
+            parseChatCompletionsSSE({
+                event: null,
+                data: '{"choices":[{"delta":{},"finish_reason":"length"}]}',
+            }),
+        ).toEqual({ stopReason: 'length' });
+        expect(
+            parseChatCompletionsSSE({
+                event: null,
+                data: '{"choices":[{"delta":{"content":"x"},"finish_reason":null}]}',
+            }),
+        ).toEqual({ delta: 'x' });
+    });
 });
 
 describe('chatCompletionsClient', () => {
@@ -423,6 +438,24 @@ describe('chatCompletionsClient', () => {
         const client = new ChatCompletionsClient({ fetch: fetchMock as any });
         await expect(collectStream(client.stream({ model: 'gpt', messages: [] }))).resolves.toEqual(['Hel', 'lo']);
         expect(JSON.parse(fetchMock.mock.calls[0][1].body).stream).toBe(true);
+    });
+
+    it('invokes onStopReason when the stream ends with finish_reason length', async () => {
+        const fetchMock = vi
+            .fn()
+            .mockResolvedValue(
+                sseResponse([
+                    sseEvent(null, '{"choices":[{"delta":{"content":"半截"}}]}'),
+                    sseEvent(null, '{"choices":[{"delta":{},"finish_reason":"length"}]}'),
+                    sseEvent(null, '[DONE]'),
+                ]),
+            );
+        const client = new ChatCompletionsClient({ fetch: fetchMock as any });
+        const reasons: string[] = [];
+        await expect(
+            collectStream(client.stream({ model: 'gpt', messages: [], onStopReason: r => reasons.push(r) })),
+        ).resolves.toEqual(['半截']);
+        expect(reasons).toEqual(['length']);
     });
 
     it('throws on http failure with error message', async () => {

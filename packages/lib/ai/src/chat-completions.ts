@@ -245,8 +245,14 @@ export function parseChatCompletionsSSE(sse: SSEMessage): SSEParseResult {
     if (payload.error) {
         return { error: payload.error.message || 'Unknown error' };
     }
-    const delta = payload.choices?.at(0)?.delta?.content;
-    return typeof delta === 'string' ? { delta } : {};
+    const choice = payload.choices?.at(0);
+    const delta = choice?.delta?.content;
+    const stopReason =
+        typeof choice?.finish_reason === 'string' && choice.finish_reason ? choice.finish_reason : undefined;
+    return {
+        ...(typeof delta === 'string' ? { delta } : {}),
+        ...(stopReason ? { stopReason } : {}),
+    };
 }
 
 export class ChatCompletionsClient implements LLMClient {
@@ -292,9 +298,12 @@ export class ChatCompletionsClient implements LLMClient {
     async *stream(options: CompletionOptions): AsyncIterable<string> {
         const response = await this.request(options, true);
         for await (const sse of iterSSEMessages(response)) {
-            const { delta, finish, error } = parseChatCompletionsSSE(sse);
+            const { delta, finish, error, stopReason } = parseChatCompletionsSSE(sse);
             if (error) {
                 throw new Error(error);
+            }
+            if (stopReason) {
+                options.onStopReason?.(stopReason);
             }
             if (finish) {
                 return;

@@ -66,6 +66,8 @@ export interface CompletionOptions {
     extra?: Record<string, unknown>;
     /** 可选:提供给模型的工具列表;为空/未设时不发送 tools 字段 */
     tools?: ToolDefinition[];
+    /** 可选:流式生成结束时由客户端回填停止原因(如 length/max_tokens),complete 路径走 CompletionResult.stopReason */
+    onStopReason?: (reason: string) => void;
 }
 
 export interface CompletionResult {
@@ -132,4 +134,6 @@ export interface SSEParseResult {
     delta?: string;
     finish?: boolean;
     error?: string;
+    /** 本帧携带的停止原因(流式结束帧),如 length / max_tokens / stop */
+    stopReason?: string;
 }

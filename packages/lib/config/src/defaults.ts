@@ -9,7 +9,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
     systemInitMessage: null,
     streamMode: true,
     chatCompleteApiTimeout: 0,
-    maxOutputTokens: 0,
+    // 默认给足输出上限:0 表示不向上游传 max_tokens、吃上游默认(聚合供应商
+    // 常见默认仅 2048/4096 token,长回答会被 finish_reason=length 静默截断)
+    maxOutputTokens: 8192,
     telegramMinStreamInterval: 0,
     telegramPhotoSizeOffset: 1,
     telegramImageTransferMode: 'base64',

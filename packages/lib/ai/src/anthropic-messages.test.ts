@@ -118,6 +118,15 @@ describe('parseAnthropicMessagesSSE', () => {
         });
     });
 
+    it('surfaces stop_reason from message_delta (max_tokens = length truncation)', () => {
+        expect(
+            parseAnthropicMessagesSSE({
+                event: 'message_delta',
+                data: '{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}',
+            }),
+        ).toEqual({ stopReason: 'max_tokens' });
+    });
+
     it('ignores unrelated events', () => {
         expect(parseAnthropicMessagesSSE({ event: 'message_start', data: '{"type":"message_start"}' })).toEqual({});
     });

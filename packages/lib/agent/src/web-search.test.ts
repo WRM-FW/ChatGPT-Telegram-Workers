@@ -1,6 +1,8 @@
 import type { CompletionOptions, CompletionResult, LLMClient } from '@chatgpt-telegram-workers/ai';
 import { normalizeConfig } from '@chatgpt-telegram-workers/config';
 import {
+    ANSWER_TRUNCATED_NOTE,
+    CONTINUATION_INSTRUCTION,
     chatWithForcedWebSearch,
     chatWithWebSearchTool,
     formatSourcesNote,
@@ -625,5 +627,102 @@ describe('DSML follow-up searches in no-tools rounds', () => {
         expect(client.streamCalls).toHaveLength(2);
         expect(text).toBe('北京今天晴。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj');
         expect(text).not.toContain('DSML');
+    });
+});
+
+describe('length truncation continuation', () => {
+    it('continues a length-truncated streamed final round and concatenates the parts', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi
+                .fn()
+                .mockResolvedValue(
+                    tavilyResponse({
+                        answer: 'A',
+                        results: [{ title: '天气', url: 'https://example.com', content: '晴' }],
+                    }),
+                ),
+        );
+        let streamCount = 0;
+        // consumeTextStream 每累计 30 字符才推送一次,测试文本需足够长才会触发流式展示
+        const part1 = '半截回答'.repeat(10);
+        const part2 = '续写部分'.repeat(10);
+        const client = fakeClient({
+            complete: async () => toolCallResult,
+            stream: (options: CompletionOptions) => {
+                streamCount++;
+                const count = streamCount;
+                return (async function* () {
+                    if (count === 1) {
+                        yield part1;
+                        options.onStopReason?.('length');
+                    } else {
+                        yield part2;
+                        options.onStopReason?.('stop');
+                    }
+                })();
+            },
+        });
+        const streamed: string[] = [];
+        const text = await chatWithWebSearchTool(
+            client,
+            baseOptions,
+            async t => {
+                streamed.push(t);
+            },
+            settings,
+            'tvly-key',
+        );
+        // 续写轮被发起:消息里带半截回答(assistant)+ 续写指令(user)
+        expect(client.streamCalls).toHaveLength(2);
+        const contMessages = client.streamCalls[1].messages;
+        expect(contMessages.at(-2)).toMatchObject({ role: 'assistant', content: part1 });
+        expect(contMessages.at(-1)).toMatchObject({ role: 'user', content: CONTINUATION_INSTRUCTION });
+        // 两段拼接为完整回答,后附信息源清单,无截断注记
+        expect(text).toBe(`${part1}${part2}\n\n（本回答使用了联网搜索）\n天气：https://example.com`);
+        expect(text).not.toContain('未能写完');
+        // 流式展示是拼上前文的(不「重开」):最后一次推送包含拼接后的全文
+        expect(streamed.length).toBeGreaterThan(0);
+        expect(streamed.at(-1)).toContain(`${part1}${part2}`);
+    });
+
+    it('appends the truncation note when the continuation is truncated again', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(tavilyResponse({ answer: 'A', results: [] })));
+        const client = fakeClient({
+            complete: async () => toolCallResult,
+            stream: (options: CompletionOptions) =>
+                (async function* () {
+                    yield '半截';
+                    options.onStopReason?.('length');
+                })(),
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+        // 只续写一轮:共 2 次流式请求;仍被截断则明确标注,不静默
+        expect(client.streamCalls).toHaveLength(2);
+        expect(text).toContain('半截半截');
+        expect(text).toContain(ANSWER_TRUNCATED_NOTE);
+    });
+
+    it('continues a length-truncated non-streamed first answer without tool calls', async () => {
+        const client = fakeClient({
+            complete: async (_options, call) =>
+                call === 1 ? { text: '半截', stopReason: 'length' } : { text: '续写', stopReason: 'stop' },
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        expect(client.completeCalls).toHaveLength(2);
+        expect(client.completeCalls[1].messages.at(-1)).toMatchObject({
+            role: 'user',
+            content: CONTINUATION_INSTRUCTION,
+        });
+        expect(text).toBe('半截续写');
+    });
+
+    it('does not continue when the answer ends normally', async () => {
+        const client = fakeClient({
+            complete: async () => ({ text: '完整回答', stopReason: 'stop' }),
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+        expect(client.completeCalls).toHaveLength(1);
+        expect(text).toBe('完整回答');
     });
 });

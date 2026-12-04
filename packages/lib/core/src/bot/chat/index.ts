@@ -3,7 +3,41 @@ import type * as Telegram from 'telegram-bot-api-types';
 import type { WorkerContext } from '../context';
 import { loadChatLLM, requestCompletionsFromLLM } from '@chatgpt-telegram-workers/agent';
 import { ENV } from '@chatgpt-telegram-workers/config';
-import { createTelegramBotAPI, MessageSender } from '@chatgpt-telegram-workers/telegram';
+import { createTelegramBotAPI, MessageSender, TELEGRAM_MESSAGE_LIMIT } from '@chatgpt-telegram-workers/telegram';
+
+/** 从失败响应里取 Telegram 建议的重试等待(毫秒):优先 Retry-After 头,其次 429 响应体 parameters.retry_after */
+async function retryDelayMs(resp: Response): Promise<number> {
+    const header = Number.parseInt(resp.headers.get('Retry-After') || '');
+    if (Number.isFinite(header) && header >= 0) {
+        return Math.min(header * 1000, 10_000);
+    }
+    try {
+        const body = (await resp.clone().json()) as { parameters?: { retry_after?: number } };
+        const retryAfter = body?.parameters?.retry_after;
+        if (typeof retryAfter === 'number' && retryAfter >= 0) {
+            return Math.min(retryAfter * 1000, 10_000);
+        }
+    } catch {
+        // 响应体不可解析时用默认等待
+    }
+    return 1000;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/**
+ * 最终答案的投递:先按富文本发送;失败(典型是流式编辑过多触发 429)时按
+ * Telegram 建议等待后以纯文本重试。仅对单条消息(<=4096)重试——单条编辑
+ * 是幂等的,不会像多段发送那样在重试时产生重复片段。
+ */
+async function sendFinalAnswer(sender: MessageSender, answer: string): Promise<Response> {
+    let resp = await sender.sendRichText(answer);
+    for (let attempt = 0; attempt < 2 && !resp.ok && answer.length <= TELEGRAM_MESSAGE_LIMIT; attempt++) {
+        await sleep(await retryDelayMs(resp));
+        resp = await sender.sendPlainText(answer);
+    }
+    return resp;
+}
 
 export async function chatWithMessage(
     message: Telegram.Message,
@@ -42,15 +76,19 @@ export async function chatWithMessage(
                     if (nextEnableTime && nextEnableTime > Date.now()) {
                         return;
                     }
-                    const resp = await sender.sendPlainText(text);
-                    // 判断429
+                    // 流式展示只编辑占位消息一条:累计文本超过 Telegram 单条上限时
+                    // 只展示尾部,绝不触发 MessageSender 的分段发送——分段会新发
+                    // 消息并让 sender 的 message_id 漂移到片段消息上,最终全文
+                    // 编辑就会落错消息、占位消息残留半截文本。全文由收尾的
+                    // sendFinalAnswer 负责完整投递(必要时分段)。
+                    const display =
+                        text.length > TELEGRAM_MESSAGE_LIMIT ? text.slice(text.length - TELEGRAM_MESSAGE_LIMIT) : text;
+                    const resp = await sender.sendPlainText(display);
+                    // 判断429:Telegram 的 retry_after 在响应体 parameters 里(头里通常没有)
                     if (resp.status === 429) {
-                        // 获取重试时间
-                        const retryAfter = Number.parseInt(resp.headers.get('Retry-After') || '');
-                        if (retryAfter) {
-                            nextEnableTime = Date.now() + retryAfter * 1000;
-                            return;
-                        }
+                        const delay = await retryDelayMs(resp);
+                        nextEnableTime = Date.now() + delay;
+                        return;
                     }
                     nextEnableTime = null;
                     if (resp.ok) {
@@ -81,7 +119,7 @@ export async function chatWithMessage(
         if (nextEnableTime !== null && nextEnableTime > Date.now()) {
             await new Promise(resolve => setTimeout(resolve, (nextEnableTime ?? 0) - Date.now()));
         }
-        return sender.sendRichText(answer);
+        return sendFinalAnswer(sender, answer);
     } catch (e) {
         let errMsg = `Error: ${(e as Error).message}`;
         if (errMsg.length > 2048) {

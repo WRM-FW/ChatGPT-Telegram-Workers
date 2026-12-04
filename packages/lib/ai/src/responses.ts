@@ -102,8 +102,9 @@ export function parseResponsesSSE(sse: SSEMessage): SSEParseResult {
         case 'response.output_text.delta':
             return typeof payload.delta === 'string' ? { delta: payload.delta } : {};
         case 'response.completed':
+            return { finish: true, stopReason: 'stop' };
         case 'response.incomplete':
-            return { finish: true };
+            return { finish: true, stopReason: payload.response?.incomplete_details?.reason || 'incomplete' };
         case 'response.failed':
             return { error: payload.response?.error?.message || 'Response failed' };
         case 'error':
@@ -156,9 +157,12 @@ export class ResponsesClient implements LLMClient {
     async *stream(options: CompletionOptions): AsyncIterable<string> {
         const response = await this.request(options, true);
         for await (const sse of iterSSEMessages(response)) {
-            const { delta, finish, error } = parseResponsesSSE(sse);
+            const { delta, finish, error, stopReason } = parseResponsesSSE(sse);
             if (error) {
                 throw new Error(error);
+            }
+            if (stopReason) {
+                options.onStopReason?.(stopReason);
             }
             if (finish) {
                 return;

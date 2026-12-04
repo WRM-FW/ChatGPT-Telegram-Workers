@@ -5,6 +5,58 @@ import { getTelegramConfig } from '../transport';
 
 export const DEFAULT_PARSE_MODE = 'Markdown';
 
+/** Telegram 单条消息文本上限 */
+export const TELEGRAM_MESSAGE_LIMIT = 4096;
+
+/**
+ * 把长文本切成不超过 limit 的片段:优先在窗口尾部的段落/换行边界处切,
+ * 避免把 URL、句子拦腰截断;窗口内没有换行时才硬切(并避开 UTF-16
+ * 代理对中间,防止切出乱码)。边界太靠前(切出的片段过短)时也回退硬切。
+ */
+export function splitMessageText(message: string, limit: number = TELEGRAM_MESSAGE_LIMIT): string[] {
+    const chunks: string[] = [];
+    let rest = message;
+    while (rest.length > limit) {
+        let cut = limit;
+        const windowStart = Math.max(0, limit - 1024);
+        const window = rest.slice(windowStart, limit);
+        const paraIdx = window.lastIndexOf('\n\n');
+        const lineIdx = window.lastIndexOf('\n');
+        const boundary = paraIdx >= 0 ? paraIdx : lineIdx;
+        if (boundary >= 0 && windowStart + boundary >= Math.floor(limit / 2)) {
+            cut = windowStart + boundary;
+            chunks.push(rest.slice(0, cut));
+            // 切点处的换行不重复出现在下一片段开头
+            rest = rest.slice(cut).replace(/^\n+/, '');
+            continue;
+        }
+        // 硬切时避开代理对中间(高代理项在切点前一位时退一格)
+        const code = rest.charCodeAt(cut - 1);
+        if (code >= 0xd800 && code <= 0xdbff) {
+            cut -= 1;
+        }
+        chunks.push(rest.slice(0, cut));
+        rest = rest.slice(cut);
+    }
+    if (rest.length > 0) {
+        chunks.push(rest);
+    }
+    return chunks;
+}
+
+/** 判断一次失败的编辑是否为「内容未变化」(重发相同内容时 Telegram 返回 400,应视为已送达) */
+async function isNotModifiedError(resp: Response): Promise<boolean> {
+    if (resp.status !== 400) {
+        return false;
+    }
+    try {
+        const body = (await resp.clone().json()) as { description?: string };
+        return /message is not modified/i.test(body?.description ?? '');
+    } catch {
+        return false;
+    }
+}
+
 class MessageContext implements Record<string, any> {
     chat_id: number;
     message_id: number | null = null; // 当前发生的消息，用于后续编辑
@@ -131,25 +183,25 @@ export class MessageSender {
 
     private async sendLongMessage(message: string, context: MessageContext): Promise<Response> {
         const chatContext = { ...context };
-        const limit = 4096;
+        const limit = TELEGRAM_MESSAGE_LIMIT;
         if (message.length <= limit) {
             // 原始消息长度小于限制，直接使用当前parse_mode发送
             const resp = await this.sendMessage(this.renderMessage(context.parse_mode, message), chatContext);
-            if (resp.status === 200) {
-                // 发送成功，直接返回
+            if (resp.status === 200 || (await isNotModifiedError(resp))) {
+                // 发送成功(或内容未变化、视为已送达)，直接返回
                 return resp;
             }
         }
         // 拆分消息后可能导致markdown格式错乱，所以采用纯文本模式发送,不使用任何parse_mode
         chatContext.parse_mode = null;
-        let lastMessageResponse = null;
-        for (let i = 0; i < message.length; i += limit) {
-            const msg = message.slice(i, Math.min(i + limit, message.length));
+        let lastMessageResponse: Response | null = null;
+        const chunks = splitMessageText(message, limit);
+        for (let i = 0; i < chunks.length; i++) {
             if (i > 0) {
                 chatContext.message_id = null;
             }
-            lastMessageResponse = await this.sendMessage(msg, chatContext);
-            if (lastMessageResponse.status !== 200) {
+            lastMessageResponse = await this.sendMessage(chunks[i], chatContext);
+            if (lastMessageResponse.status !== 200 && !(await isNotModifiedError(lastMessageResponse))) {
                 break;
             }
         }

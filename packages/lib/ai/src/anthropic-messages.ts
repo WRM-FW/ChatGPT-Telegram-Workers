@@ -98,6 +98,10 @@ export function parseAnthropicMessagesSSE(sse: SSEMessage): SSEParseResult {
                 return { delta: payload.delta.text };
             }
             return {};
+        case 'message_delta':
+            return typeof payload.delta?.stop_reason === 'string' && payload.delta.stop_reason
+                ? { stopReason: payload.delta.stop_reason }
+                : {};
         case 'message_stop':
             return { finish: true };
         case 'error':
@@ -149,9 +153,12 @@ export class AnthropicMessagesClient implements LLMClient {
     async *stream(options: CompletionOptions): AsyncIterable<string> {
         const response = await this.request(options, true);
         for await (const sse of iterSSEMessages(response)) {
-            const { delta, finish, error } = parseAnthropicMessagesSSE(sse);
+            const { delta, finish, error, stopReason } = parseAnthropicMessagesSSE(sse);
             if (error) {
                 throw new Error(error);
+            }
+            if (stopReason) {
+                options.onStopReason?.(stopReason);
             }
             if (finish) {
                 return;

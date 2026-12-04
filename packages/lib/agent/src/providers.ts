@@ -31,6 +31,20 @@ export const WEB_SEARCH_LIMIT_NOTE = `Search skipped: at most ${MAX_WEB_SEARCH_C
 /** 单个调用搜索失败时回复的 tool 结果(同轮其他调用仍可成功) */
 const WEB_SEARCH_CALL_FAILED_RESULT = 'Search failed for this query.';
 
+/** 视为「被输出长度上限截断」的停止原因(各协议命名不同:chat-completions=length、anthropic=max_tokens、responses=max_output_tokens) */
+const LENGTH_STOP_REASONS = new Set(['length', 'max_tokens', 'max_output_tokens']);
+
+export function isLengthStopReason(reason: string | null | undefined): boolean {
+    return reason != null && LENGTH_STOP_REASONS.has(reason);
+}
+
+/** 续写一轮后仍被长度截断时追加到回答末尾的注记(被截断绝不静默) */
+export const ANSWER_TRUNCATED_NOTE = '\n\n（已达到输出长度上限，回答未能写完；可以回复「继续」让我接着写）';
+
+/** 长度截断后续写轮次的用户指令 */
+export const CONTINUATION_INSTRUCTION =
+    '请从上文中断的地方继续写下去，不要重复已经写过的内容，不要加开场白，直接续写。';
+
 /**
  * 本轮搜索会话:跨阶段(工具首轮 / DSML 追加轮 / 强制搜索)共享计数与信息源。
  * 计数口径:MAX_WEB_SEARCH_CALLS_PER_ROUND 是「整轮对话实际执行 Tavily 的总次数」
@@ -129,7 +143,18 @@ function guardStreamHandler(onStream: StreamHandler): StreamHandler {
  * 结果统一做「提取调用 + 清除标记」;检出 web_search 调用且允许追加时,真正
  * 执行搜索(计入整轮上限)、注入 tool 结果、再补一轮最终补全。追加只做一轮,
  * 第二轮再检出的调用只清除不再执行,防止循环。
+ *
+ * 同时处理长度截断:此前 SSE 解析直接丢弃 finish_reason、非流式 stopReason
+ * 也无人检查,上游以 length 结束的半截回答会被原样当成完整回答交付。这里
+ * 捕获停止原因,被长度截断时自动续写一轮(半截回答作 assistant 消息 + 续写
+ * 指令,流式展示拼上前文避免消息内容「重开」);续写后仍被截断则在文末附
+ * ANSWER_TRUNCATED_NOTE,绝不静默。
  */
+interface ProducedAnswer {
+    text: string;
+    stopReason: string | null;
+}
+
 async function produceAnswer(
     client: LLMClient,
     options: CompletionOptions,
@@ -138,12 +163,21 @@ async function produceAnswer(
     session: SearchSession,
     tavilyApiKey: string,
     allowFollowUp = true,
-): Promise<string> {
+    allowContinuation = true,
+): Promise<ProducedAnswer> {
     let text: string;
     let calls: ToolCall[];
+    let stopReason: string | null = null;
     if (onStream) {
+        const streamOptions: CompletionOptions = {
+            ...options,
+            onStopReason: reason => {
+                stopReason = reason;
+                options.onStopReason?.(reason);
+            },
+        };
         const raw = await consumeTextStream(
-            client.stream(options),
+            client.stream(streamOptions),
             guardStreamHandler(onStream),
             settings.telegramMinStreamInterval,
         );
@@ -154,29 +188,59 @@ async function produceAnswer(
         const result = await client.complete(options);
         text = result.text;
         calls = result.toolCalls ?? [];
+        stopReason = result.stopReason ?? null;
     }
     const searchCalls = calls.filter(call => call.name === WEB_SEARCH_TOOL_NAME);
-    if (!allowFollowUp || !searchCalls.length) {
-        return text;
+    if (allowFollowUp && searchCalls.length) {
+        const contents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
+        const followMessages: Message[] = [
+            { role: 'assistant', content: text, toolCalls: searchCalls },
+            ...searchCalls.map((call, index): Message => ({
+                role: 'tool',
+                content: contents[index],
+                toolCallId: call.id,
+            })),
+        ];
+        return produceAnswer(
+            client,
+            { ...options, messages: [...options.messages, ...followMessages] },
+            onStream,
+            settings,
+            session,
+            tavilyApiKey,
+            false,
+            allowContinuation,
+        );
     }
-    const contents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
-    const followMessages: Message[] = [
-        { role: 'assistant', content: text, toolCalls: searchCalls },
-        ...searchCalls.map((call, index): Message => ({
-            role: 'tool',
-            content: contents[index],
-            toolCallId: call.id,
-        })),
-    ];
-    return produceAnswer(
-        client,
-        { ...options, messages: [...options.messages, ...followMessages] },
-        onStream,
-        settings,
-        session,
-        tavilyApiKey,
-        false,
-    );
+    if (isLengthStopReason(stopReason)) {
+        if (allowContinuation) {
+            const joinedStream: StreamHandler | null = onStream
+                ? async partial => {
+                      await onStream(text + partial);
+                  }
+                : null;
+            const cont = await produceAnswer(
+                client,
+                {
+                    ...options,
+                    messages: [
+                        ...options.messages,
+                        { role: 'assistant', content: text },
+                        { role: 'user', content: CONTINUATION_INSTRUCTION },
+                    ],
+                },
+                joinedStream,
+                settings,
+                session,
+                tavilyApiKey,
+                false,
+                false,
+            );
+            return { text: text + cont.text.replace(/^\s+/, ''), stopReason: cont.stopReason };
+        }
+        return { text: text + ANSWER_TRUNCATED_NOTE, stopReason };
+    }
+    return { text, stopReason };
 }
 
 /**
@@ -202,17 +266,39 @@ export async function chatWithWebSearchTool(
     if (!searchCalls.length) {
         // 模型没调工具:非流式首轮结果即最终回答;流式场景改走原流式请求
         // (流式回答仍经 produceAnswer 做 DSML 提取/清除与追加搜索)
-        const text = onStream
-            ? await produceAnswer(client, options, onStream, settings, session, tavilyApiKey)
-            : first.text;
-        return finalizeAnswer(text, session);
+        if (onStream) {
+            const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+            return finalizeAnswer(text, session);
+        }
+        if (isLengthStopReason(first.stopReason)) {
+            // 非流式首轮就被长度截断:续写一轮再收尾(续写轮仍被截断时 produceAnswer 内部附注记)
+            const cont = await produceAnswer(
+                client,
+                {
+                    ...options,
+                    messages: [
+                        ...options.messages,
+                        { role: 'assistant', content: first.text },
+                        { role: 'user', content: CONTINUATION_INSTRUCTION },
+                    ],
+                },
+                null,
+                settings,
+                session,
+                tavilyApiKey,
+                false,
+                false,
+            );
+            return finalizeAnswer(first.text + cont.text.replace(/^\s+/, ''), session);
+        }
+        return finalizeAnswer(first.text, session);
     }
 
     const toolContents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
     if (session.executed > 0 && session.failed === session.executed) {
         // 实际执行的搜索全部失败:降级为普通回答(收尾时 finalizeAnswer 附失败注记;
         // 若降级回答里又检出 DSML 调用并搜成功,则改为附信息源清单)
-        const text = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
         return finalizeAnswer(text, session);
     }
     const toolMessages: Message[] = [
@@ -223,7 +309,7 @@ export async function chatWithWebSearchTool(
             toolCallId: call.id,
         })),
     ];
-    const text = await produceAnswer(
+    const { text } = await produceAnswer(
         client,
         { ...options, messages: [...options.messages, ...toolMessages] },
         onStream,
@@ -264,7 +350,7 @@ export async function chatWithForcedWebSearch(
         session.sources.push(...searched.sources);
     } catch {
         session.failed++;
-        const text = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
         return finalizeAnswer(text, session);
     }
     const call: ToolCall = {
@@ -276,7 +362,7 @@ export async function chatWithForcedWebSearch(
         { role: 'assistant', content: '', toolCalls: [call] },
         { role: 'tool', content: result, toolCallId: call.id },
     ];
-    const text = await produceAnswer(
+    const { text } = await produceAnswer(
         client,
         { ...options, messages: [...options.messages, ...toolMessages] },
         onStream,
@@ -353,13 +439,22 @@ export function createChatAgent(
                     return await chatWithWebSearchTool(client, options, onStream, settings, tavilyApiKey);
                 }
                 if (onStream) {
-                    return await consumeTextStream(
-                        client.stream(options),
+                    // 无工具路径不做续写,但长度截断至少要标注,不静默交付半截回答
+                    let stopReason: string | null = null;
+                    const text = await consumeTextStream(
+                        client.stream({
+                            ...options,
+                            onStopReason: reason => {
+                                stopReason = reason;
+                            },
+                        }),
                         onStream,
                         settings.telegramMinStreamInterval,
                     );
+                    return isLengthStopReason(stopReason) ? text + ANSWER_TRUNCATED_NOTE : text;
                 }
-                return (await client.complete(options)).text;
+                const result = await client.complete(options);
+                return isLengthStopReason(result.stopReason) ? result.text + ANSWER_TRUNCATED_NOTE : result.text;
             } finally {
                 clear();
             }

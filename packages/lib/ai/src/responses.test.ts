@@ -106,9 +106,20 @@ describe('parseResponsesSSE', () => {
     it('finishes on completed and incomplete', () => {
         expect(parseResponsesSSE({ event: 'response.completed', data: '{"type":"response.completed"}' })).toEqual({
             finish: true,
+            stopReason: 'stop',
         });
         expect(parseResponsesSSE({ event: 'response.incomplete', data: '{"type":"response.incomplete"}' })).toEqual({
             finish: true,
+            stopReason: 'incomplete',
+        });
+        expect(
+            parseResponsesSSE({
+                event: 'response.incomplete',
+                data: '{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}',
+            }),
+        ).toEqual({
+            finish: true,
+            stopReason: 'max_output_tokens',
         });
     });
 
