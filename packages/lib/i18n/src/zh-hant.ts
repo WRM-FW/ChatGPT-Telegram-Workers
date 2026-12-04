@@ -14,6 +14,7 @@ export default {
             echo: '回显消息',
             models: '切換對話模式',
             admin: '打開管理後台 (Mini App)',
+            search: '聯網搜尋並回答問題，完整命令格式為`/search 問題`，例如`/search 今天北京的天氣`',
         },
         new: { new_chat_start: '開始一個新對話' },
     },

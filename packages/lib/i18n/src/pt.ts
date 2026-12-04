@@ -14,6 +14,7 @@ export default {
             echo: 'Repetir a mensagem',
             models: 'Mudar o modelo de diálogo',
             admin: 'Abrir o painel de administração (Mini App)',
+            search: 'Pesquisar na web e responder à pergunta, o formato completo do comando é `/search pergunta`, por exemplo `/search tempo em Pequim hoje`',
         },
         new: { new_chat_start: 'Uma nova conversa foi iniciada' },
     },

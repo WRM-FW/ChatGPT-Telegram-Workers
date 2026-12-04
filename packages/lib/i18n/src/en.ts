@@ -14,6 +14,7 @@ export default {
             echo: 'Echo the message',
             models: 'switch chat model',
             admin: 'Open the admin panel (Mini App)',
+            search: 'Search the web and answer the question, the complete command format is `/search question`, for example `/search weather in Beijing today`',
         },
         new: { new_chat_start: 'A new conversation has started' },
     },
