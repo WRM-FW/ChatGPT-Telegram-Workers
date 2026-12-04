@@ -68,6 +68,69 @@ describe('buildChatCompletionsBody', () => {
         );
         expect(body.messages).toEqual([{ role: 'system', content: 'sys' }]);
     });
+
+    it('omits tools when none are configured', () => {
+        expect(buildChatCompletionsBody(options, false).tools).toBeUndefined();
+        expect(buildChatCompletionsBody({ ...options, tools: [] }, false).tools).toBeUndefined();
+    });
+
+    it('renders tools, assistant tool_calls and tool result messages', () => {
+        const body = buildChatCompletionsBody(
+            {
+                model: 'gpt',
+                tools: [
+                    {
+                        name: 'web_search',
+                        description: 'Search the web',
+                        parameters: {
+                            type: 'object',
+                            properties: { query: { type: 'string' } },
+                            required: ['query'],
+                        },
+                    },
+                ],
+                messages: [
+                    { role: 'user', content: 'weather?' },
+                    {
+                        role: 'assistant',
+                        content: '',
+                        toolCalls: [{ id: 'call_1', name: 'web_search', arguments: '{"query":"weather"}' }],
+                    },
+                    { role: 'tool', content: 'sunny', toolCallId: 'call_1' },
+                ],
+            },
+            false,
+        );
+        expect(body.tools).toEqual([
+            {
+                type: 'function',
+                function: {
+                    name: 'web_search',
+                    description: 'Search the web',
+                    parameters: {
+                        type: 'object',
+                        properties: { query: { type: 'string' } },
+                        required: ['query'],
+                    },
+                },
+            },
+        ]);
+        expect(body.messages).toEqual([
+            { role: 'user', content: 'weather?' },
+            {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                    {
+                        id: 'call_1',
+                        type: 'function',
+                        function: { name: 'web_search', arguments: '{"query":"weather"}' },
+                    },
+                ],
+            },
+            { role: 'tool', content: 'sunny', tool_call_id: 'call_1' },
+        ]);
+    });
 });
 
 describe('parseChatCompletionsResponse', () => {
@@ -99,6 +162,38 @@ describe('parseChatCompletionsResponse', () => {
                 ],
             }).text,
         ).toBe('ab');
+    });
+
+    it('extracts tool calls from the response message', () => {
+        const result = parseChatCompletionsResponse({
+            choices: [
+                {
+                    message: {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [
+                            {
+                                id: 'call_1',
+                                type: 'function',
+                                function: { name: 'web_search', arguments: '{"query":"weather"}' },
+                            },
+                            { id: 'call_2', type: 'function', function: { name: '', arguments: '' } },
+                        ],
+                    },
+                    finish_reason: 'tool_calls',
+                },
+            ],
+        });
+        expect(result.text).toBe('');
+        expect(result.stopReason).toBe('tool_calls');
+        expect(result.toolCalls).toEqual([{ id: 'call_1', name: 'web_search', arguments: '{"query":"weather"}' }]);
+    });
+
+    it('leaves toolCalls unset for plain text responses', () => {
+        const result = parseChatCompletionsResponse({
+            choices: [{ message: { role: 'assistant', content: 'hi' }, finish_reason: 'stop' }],
+        });
+        expect(result.toolCalls).toBeUndefined();
     });
 });
 

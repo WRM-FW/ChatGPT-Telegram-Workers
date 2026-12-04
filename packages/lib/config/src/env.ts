@@ -23,6 +23,8 @@ class Environment {
     ADMIN_PASSWORD = '';
     /** 可选:设置后注册 webhook 时携带 secret_token 并校验其请求头,防伪造更新 */
     TELEGRAM_SECRET_TOKEN = '';
+    /** 可选:Tavily 联网搜索 API Key,设置后 chat-completions 聊天管线启用 web_search 工具调用;不设即关闭 */
+    TAVILY_API_KEY = '';
     /** 可选:公网 HTTPS 地址,设置后优先于 KV 配置里的 publicBaseUrl */
     PUBLIC_BASE_URL = '';
 
@@ -78,6 +80,13 @@ class Environment {
             `${source.PUBLIC_BASE_URL}`.trim() !== ''
         ) {
             this.PUBLIC_BASE_URL = `${source.PUBLIC_BASE_URL}`.trim().replace(/\/+$/, '');
+        }
+        if (
+            source.TAVILY_API_KEY !== undefined &&
+            source.TAVILY_API_KEY !== null &&
+            `${source.TAVILY_API_KEY}`.trim() !== ''
+        ) {
+            this.TAVILY_API_KEY = `${source.TAVILY_API_KEY}`.trim();
         }
     }
 

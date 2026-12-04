@@ -1,8 +1,58 @@
-import type { ClientConfig, CompletionOptions } from '@chatgpt-telegram-workers/ai';
+import type { ClientConfig, CompletionOptions, LLMClient, Message } from '@chatgpt-telegram-workers/ai';
 import type { AppSettings, ChatProviderConfig, ImageProviderConfig } from '@chatgpt-telegram-workers/config';
-import type { ChatAgent, ImageAgent } from './types';
+import type { ChatAgent, ImageAgent, StreamHandler } from './types';
 import { createClient, createImageClient, findChatProtocol } from '@chatgpt-telegram-workers/ai';
+import { ENV } from '@chatgpt-telegram-workers/config';
 import { consumeTextStream } from './stream';
+import { parseWebSearchQuery, searchTavily, WEB_SEARCH_TOOL, WEB_SEARCH_TOOL_NAME } from './web-search';
+
+/** 联网搜索失败降级时追加到回答末尾的注记 */
+export const WEB_SEARCH_FAILED_NOTE = '\n\n（联网搜索失败，本次回答未使用搜索结果）';
+
+/**
+ * 带 web_search 工具的一轮聊天(仅 chat-completions 且配置了 TAVILY_API_KEY 时走这里):
+ * 第 1 次非流式请求带 tools 探测 tool_calls;模型不调工具则回到原流程
+ * (流式场景改走原流式请求);调了 web_search 就执行 Tavily 搜索,把
+ * assistant(tool_calls) + tool(结果) 追加后发第 2 次请求生成最终回答
+ * (不再带 tools,最多 1 轮)。搜索失败降级为普通回答并在末尾加注记。
+ */
+export async function chatWithWebSearchTool(
+    client: LLMClient,
+    options: CompletionOptions,
+    onStream: StreamHandler | null,
+    settings: AppSettings,
+    tavilyApiKey: string,
+): Promise<string> {
+    const answer = async (opts: CompletionOptions): Promise<string> => {
+        if (onStream) {
+            return consumeTextStream(client.stream(opts), onStream, settings.telegramMinStreamInterval);
+        }
+        return (await client.complete(opts)).text;
+    };
+
+    const first = await client.complete({ ...options, tools: [WEB_SEARCH_TOOL] });
+    const searchCall = first.toolCalls?.find(call => call.name === WEB_SEARCH_TOOL_NAME);
+    if (!searchCall) {
+        // 模型没调工具:非流式首轮结果即最终回答;流式场景改走原流式请求
+        return onStream ? answer(options) : first.text;
+    }
+
+    let toolMessages: Message[];
+    try {
+        const query = parseWebSearchQuery(searchCall);
+        if (!query) {
+            throw new Error('web_search called without a query');
+        }
+        const result = await searchTavily(query, tavilyApiKey, fetch, options.signal);
+        toolMessages = [
+            { role: 'assistant', content: first.text, toolCalls: [searchCall] },
+            { role: 'tool', content: result, toolCallId: searchCall.id },
+        ];
+    } catch {
+        return (await answer(options)) + WEB_SEARCH_FAILED_NOTE;
+    }
+    return answer({ ...options, messages: [...options.messages, ...toolMessages] });
+}
 
 /** 走 HTTP 客户端的聊天协议(workers 有独立入口) */
 export type HttpChatProtocol = 'chat-completions' | 'anthropic-messages' | 'responses';
@@ -60,6 +110,11 @@ export function createChatAgent(
                 ...(Object.keys(extra).length ? { extra } : {}),
             };
             try {
+                // 仅 chat-completions 且配置了 TAVILY_API_KEY 时启用 web_search 工具循环;
+                // 未配置 Key 时行为与原来完全一致。
+                if (protocol === 'chat-completions' && ENV.TAVILY_API_KEY) {
+                    return await chatWithWebSearchTool(client, options, onStream, settings, ENV.TAVILY_API_KEY);
+                }
                 if (onStream) {
                     return await consumeTextStream(
                         client.stream(options),

@@ -49,13 +49,24 @@ function renderPart(part: Part): any | null {
 }
 
 function renderMessage(message: Message): any {
-    if (typeof message.content === 'string') {
-        return { role: message.role, content: message.content };
+    const rendered: any =
+        typeof message.content === 'string'
+            ? { role: message.role, content: message.content }
+            : {
+                  role: message.role,
+                  content: message.content.map(renderPart).filter(part => part !== null),
+              };
+    if (message.toolCalls?.length) {
+        rendered.tool_calls = message.toolCalls.map(call => ({
+            id: call.id,
+            type: 'function',
+            function: { name: call.name, arguments: call.arguments },
+        }));
     }
-    return {
-        role: message.role,
-        content: message.content.map(renderPart).filter(part => part !== null),
-    };
+    if (message.role === 'tool' && message.toolCallId) {
+        rendered.tool_call_id = message.toolCallId;
+    }
+    return rendered;
 }
 
 export function buildChatCompletionsBody(options: CompletionOptions, stream: boolean): any {
@@ -71,6 +82,18 @@ export function buildChatCompletionsBody(options: CompletionOptions, stream: boo
         ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
         ...(options.topP !== undefined ? { top_p: options.topP } : {}),
         ...(options.stop ? { stop: options.stop } : {}),
+        ...(options.tools?.length
+            ? {
+                  tools: options.tools.map(tool => ({
+                      type: 'function',
+                      function: {
+                          name: tool.name,
+                          ...(tool.description ? { description: tool.description } : {}),
+                          parameters: tool.parameters,
+                      },
+                  })),
+              }
+            : {}),
         messages: messages.map(renderMessage),
     };
 }
@@ -83,10 +106,21 @@ export function parseChatCompletionsResponse(data: any): CompletionResult {
     if (!choice) {
         throw new Error('Empty response from provider');
     }
+    const rawToolCalls = choice.message?.tool_calls;
+    const toolCalls = Array.isArray(rawToolCalls)
+        ? rawToolCalls
+              .filter((call: any) => call?.function?.name)
+              .map((call: any, index: number) => ({
+                  id: typeof call.id === 'string' && call.id ? call.id : `call_${index}`,
+                  name: call.function.name,
+                  arguments: typeof call.function.arguments === 'string' ? call.function.arguments : '',
+              }))
+        : undefined;
     return {
         text: contentToText(choice.message?.content),
         usage: toUsage(data?.usage),
         stopReason: choice?.finish_reason ?? null,
+        ...(toolCalls?.length ? { toolCalls } : {}),
     };
 }
 

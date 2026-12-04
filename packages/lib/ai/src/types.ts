@@ -21,11 +21,30 @@ export interface ImagePart {
 
 export type Part = TextPart | ImagePart;
 
-export type Role = 'system' | 'user' | 'assistant';
+export type Role = 'system' | 'user' | 'assistant' | 'tool';
+
+/** 模型发出的一次工具调用(function calling);arguments 为原始 JSON 字符串 */
+export interface ToolCall {
+    id: string;
+    name: string;
+    arguments: string;
+}
+
+/** 提供给模型的工具定义(OpenAI function calling 形态) */
+export interface ToolDefinition {
+    name: string;
+    description?: string;
+    /** JSON Schema 描述参数结构 */
+    parameters: Record<string, unknown>;
+}
 
 export interface Message {
     role: Role;
     content: string | Part[];
+    /** assistant 消息:本轮发出的工具调用(与 content 并存) */
+    toolCalls?: ToolCall[];
+    /** tool 消息:对应的工具调用 id */
+    toolCallId?: string;
 }
 
 export interface Usage {
@@ -45,12 +64,16 @@ export interface CompletionOptions {
     signal?: AbortSignal;
     headers?: Record<string, string>;
     extra?: Record<string, unknown>;
+    /** 可选:提供给模型的工具列表;为空/未设时不发送 tools 字段 */
+    tools?: ToolDefinition[];
 }
 
 export interface CompletionResult {
     text: string;
     usage?: Usage;
     stopReason?: string | null;
+    /** 模型本轮发出的工具调用(仅非流式 complete 可能返回) */
+    toolCalls?: ToolCall[];
 }
 
 /** 聊天协议标识(与 protocols.ts 的 ChatProtocol 同一来源) */
