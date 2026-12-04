@@ -41,6 +41,9 @@ export function isLengthStopReason(reason: string | null | undefined): boolean {
 /** 续写一轮后仍被长度截断时追加到回答末尾的注记(被截断绝不静默) */
 export const ANSWER_TRUNCATED_NOTE = '\n\n（已达到输出长度上限，回答未能写完；可以回复「继续」让我接着写）';
 
+/** 上游流停滞(无活动超时中止)时追加到回答末尾的注记(被中断绝不静默) */
+export const ANSWER_STALLED_NOTE = '\n\n（上游响应中断，回答未能写完；可以回复「继续」让我接着写）';
+
 /** 长度截断后续写轮次的用户指令 */
 export const CONTINUATION_INSTRUCTION =
     '请从上文中断的地方继续写下去，不要重复已经写过的内容，不要加开场白，直接续写。';
@@ -149,6 +152,11 @@ function guardStreamHandler(onStream: StreamHandler): StreamHandler {
  * 捕获停止原因,被长度截断时自动续写一轮(半截回答作 assistant 消息 + 续写
  * 指令,流式展示拼上前文避免消息内容「重开」);续写后仍被截断则在文末附
  * ANSWER_TRUNCATED_NOTE,绝不静默。
+ *
+ * 流停滞同样在这里收口:consumeTextStream 的无活动看门狗中止消费后,已累积
+ * 文本按「没写完」处理——续写一轮(续写轮同样带看门狗),仍不行则附
+ * ANSWER_STALLED_NOTE。追加轮/续写轮抛错时回退到已累积文本,不让异常穿透
+ * 到上层跳过 finalizeAnswer。
  */
 interface ProducedAnswer {
     text: string;
@@ -168,6 +176,7 @@ async function produceAnswer(
     let text: string;
     let calls: ToolCall[];
     let stopReason: string | null = null;
+    let stalled = false;
     if (onStream) {
         const streamOptions: CompletionOptions = {
             ...options,
@@ -180,6 +189,11 @@ async function produceAnswer(
             client.stream(streamOptions),
             guardStreamHandler(onStream),
             settings.telegramMinStreamInterval,
+            {
+                onInactivityTimeout: () => {
+                    stalled = true;
+                },
+            },
         );
         const parsed = parseDSMLToolCalls(raw);
         text = parsed.text;
@@ -201,44 +215,60 @@ async function produceAnswer(
                 toolCallId: call.id,
             })),
         ];
-        return produceAnswer(
-            client,
-            { ...options, messages: [...options.messages, ...followMessages] },
-            onStream,
-            settings,
-            session,
-            tavilyApiKey,
-            false,
-            allowContinuation,
-        );
+        try {
+            return await produceAnswer(
+                client,
+                { ...options, messages: [...options.messages, ...followMessages] },
+                onStream,
+                settings,
+                session,
+                tavilyApiKey,
+                false,
+                allowContinuation,
+            );
+        } catch (e) {
+            // 追加轮抛错(如非流式 complete 失败)时不连累已生成的内容:
+            // 用本轮文本收尾,保证上层 finalizeAnswer 仍会执行、最终消息能落上
+            console.error(e);
+            return { text, stopReason };
+        }
     }
-    if (isLengthStopReason(stopReason)) {
+    const lengthCut = isLengthStopReason(stopReason);
+    if (lengthCut || stalled) {
+        // 被长度截断或流停滞中止:都按「没写完」处理——先续写一轮,续写轮
+        // 同样带看门狗;续写失败/仍被切断则附注记,绝不静默交付半截回答
+        const cutNote = stalled && !lengthCut ? ANSWER_STALLED_NOTE : ANSWER_TRUNCATED_NOTE;
         if (allowContinuation) {
             const joinedStream: StreamHandler | null = onStream
                 ? async partial => {
                       await onStream(text + partial);
                   }
                 : null;
-            const cont = await produceAnswer(
-                client,
-                {
-                    ...options,
-                    messages: [
-                        ...options.messages,
-                        { role: 'assistant', content: text },
-                        { role: 'user', content: CONTINUATION_INSTRUCTION },
-                    ],
-                },
-                joinedStream,
-                settings,
-                session,
-                tavilyApiKey,
-                false,
-                false,
-            );
-            return { text: text + cont.text.replace(/^\s+/, ''), stopReason: cont.stopReason };
+            try {
+                const cont = await produceAnswer(
+                    client,
+                    {
+                        ...options,
+                        messages: [
+                            ...options.messages,
+                            { role: 'assistant', content: text },
+                            { role: 'user', content: CONTINUATION_INSTRUCTION },
+                        ],
+                    },
+                    joinedStream,
+                    settings,
+                    session,
+                    tavilyApiKey,
+                    false,
+                    false,
+                );
+                return { text: text + cont.text.replace(/^\s+/, ''), stopReason: cont.stopReason };
+            } catch (e) {
+                console.error(e);
+                return { text: text + cutNote, stopReason };
+            }
         }
-        return { text: text + ANSWER_TRUNCATED_NOTE, stopReason };
+        return { text: text + cutNote, stopReason };
     }
     return { text, stopReason };
 }
@@ -271,25 +301,31 @@ export async function chatWithWebSearchTool(
             return finalizeAnswer(text, session);
         }
         if (isLengthStopReason(first.stopReason)) {
-            // 非流式首轮就被长度截断:续写一轮再收尾(续写轮仍被截断时 produceAnswer 内部附注记)
-            const cont = await produceAnswer(
-                client,
-                {
-                    ...options,
-                    messages: [
-                        ...options.messages,
-                        { role: 'assistant', content: first.text },
-                        { role: 'user', content: CONTINUATION_INSTRUCTION },
-                    ],
-                },
-                null,
-                settings,
-                session,
-                tavilyApiKey,
-                false,
-                false,
-            );
-            return finalizeAnswer(first.text + cont.text.replace(/^\s+/, ''), session);
+            // 非流式首轮就被长度截断:续写一轮再收尾(续写轮仍被截断时 produceAnswer 内部附注记);
+            // 续写抛错时用首轮文本 + 截断注记收尾,保证 finalizeAnswer 执行、最终消息能落上
+            try {
+                const cont = await produceAnswer(
+                    client,
+                    {
+                        ...options,
+                        messages: [
+                            ...options.messages,
+                            { role: 'assistant', content: first.text },
+                            { role: 'user', content: CONTINUATION_INSTRUCTION },
+                        ],
+                    },
+                    null,
+                    settings,
+                    session,
+                    tavilyApiKey,
+                    false,
+                    false,
+                );
+                return finalizeAnswer(first.text + cont.text.replace(/^\s+/, ''), session);
+            } catch (e) {
+                console.error(e);
+                return finalizeAnswer(first.text + ANSWER_TRUNCATED_NOTE, session);
+            }
         }
         return finalizeAnswer(first.text, session);
     }
@@ -439,8 +475,9 @@ export function createChatAgent(
                     return await chatWithWebSearchTool(client, options, onStream, settings, tavilyApiKey);
                 }
                 if (onStream) {
-                    // 无工具路径不做续写,但长度截断至少要标注,不静默交付半截回答
+                    // 无工具路径不做续写,但长度截断/流停滞至少要标注,不静默交付半截回答
                     let stopReason: string | null = null;
+                    let stalled = false;
                     const text = await consumeTextStream(
                         client.stream({
                             ...options,
@@ -450,7 +487,15 @@ export function createChatAgent(
                         }),
                         onStream,
                         settings.telegramMinStreamInterval,
+                        {
+                            onInactivityTimeout: () => {
+                                stalled = true;
+                            },
+                        },
                     );
+                    if (stalled) {
+                        return text + ANSWER_STALLED_NOTE;
+                    }
                     return isLengthStopReason(stopReason) ? text + ANSWER_TRUNCATED_NOTE : text;
                 }
                 const result = await client.complete(options);

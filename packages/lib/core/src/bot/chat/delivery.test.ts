@@ -1,5 +1,5 @@
 import type * as Telegram from 'telegram-bot-api-types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ENV } from '@chatgpt-telegram-workers/config';
 import { configureTelegram, MessageSender, splitMessageText } from '@chatgpt-telegram-workers/telegram';
 import { handleUpdate } from '../handler/index';
@@ -104,6 +104,92 @@ describe('MessageSender long-message delivery', () => {
         await sender.sendPlainText('同样的内容');
         // 只尝试一次编辑,不再走分段回退新发一条重复消息
         expect(count).toBe(1);
+    });
+
+    it('retries a rate-limited middle chunk and still delivers the whole long message', async () => {
+        configureTelegram({ apiDomain: 'https://api.telegram.org', defaultParseMode: 'Markdown', renderMessage: null });
+        const calls: string[] = [];
+        let bAttempts = 0;
+        globalThis.fetch = (async (input: any, init?: any) => {
+            const body = init?.body ? JSON.parse(init.body) : {};
+            calls.push(body.text);
+            if (typeof body.text === 'string' && body.text.startsWith('B')) {
+                bAttempts++;
+                if (bAttempts === 1) {
+                    return jsonResponse(
+                        {
+                            ok: false,
+                            error_code: 429,
+                            description: 'Too Many Requests: retry after 0',
+                            parameters: { retry_after: 0 },
+                        },
+                        429,
+                    );
+                }
+            }
+            return jsonResponse({ ok: true, result: { message_id: 42 } });
+        }) as any;
+        const message = {
+            message_id: 10,
+            date: 1700000000,
+            chat: { id: 1001, type: 'private' },
+            from: { id: 1001, is_bot: false, first_name: 'U' },
+            text: 'hi',
+        } as Telegram.Message;
+        const sender = MessageSender.fromMessage('123:ABC', message);
+        sender.update({ message_id: 42 });
+        const longText = `${'A'.repeat(3500)}\n\n${'B'.repeat(3500)}\n\n${'C'.repeat(1000)}`;
+        const resp = await sender.sendPlainText(longText);
+        expect(resp.status).toBe(200);
+        // 中间片段被 429 后重试成功(B 出现两次:失败一次+成功一次),整篇完整投递
+        expect(bAttempts).toBe(2);
+        expect(calls.filter(t => t.startsWith('A'))).toHaveLength(1);
+        expect(calls.filter(t => t.startsWith('C'))).toHaveLength(1);
+    });
+
+    it('keeps sending later chunks when a middle chunk fails permanently, and reports the failure', async () => {
+        configureTelegram({ apiDomain: 'https://api.telegram.org', defaultParseMode: 'Markdown', renderMessage: null });
+        const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+        const calls: string[] = [];
+        let bAttempts = 0;
+        globalThis.fetch = (async (input: any, init?: any) => {
+            const body = init?.body ? JSON.parse(init.body) : {};
+            calls.push(body.text);
+            if (typeof body.text === 'string' && body.text.startsWith('B')) {
+                bAttempts++;
+                return jsonResponse(
+                    {
+                        ok: false,
+                        error_code: 500,
+                        description: 'Internal Server Error',
+                        parameters: { retry_after: 0 },
+                    },
+                    500,
+                );
+            }
+            return jsonResponse({ ok: true, result: { message_id: 42 } });
+        }) as any;
+        const message = {
+            message_id: 10,
+            date: 1700000000,
+            chat: { id: 1001, type: 'private' },
+            from: { id: 1001, is_bot: false, first_name: 'U' },
+            text: 'hi',
+        } as Telegram.Message;
+        const sender = MessageSender.fromMessage('123:ABC', message);
+        sender.update({ message_id: 42 });
+        const longText = `${'A'.repeat(3500)}\n\n${'B'.repeat(3500)}\n\n${'C'.repeat(1000)}`;
+        try {
+            const resp = await sender.sendPlainText(longText);
+            // B 段重试耗尽(1+2 次)后被记录为缺失段,但 C 段照常发出,不整篇放弃;
+            // 返回的响应状态如实反映投递不完整
+            expect(bAttempts).toBe(3);
+            expect(calls.filter(t => t.startsWith('C'))).toHaveLength(1);
+            expect(resp.status).toBe(500);
+            expect(errorSpy.mock.calls.flat().join(' ')).toContain('missing chunks');
+        } finally {
+            errorSpy.mockRestore();
+        }
     });
 });
 

@@ -57,6 +57,29 @@ async function isNotModifiedError(resp: Response): Promise<boolean> {
     }
 }
 
+/** 单个片段失败后的最大重试次数(不含首次发送) */
+const CHUNK_MAX_RETRIES = 2;
+
+const sleepMs = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+/** 从失败响应里取 Telegram 建议的重试等待(毫秒):优先 Retry-After 头,其次响应体 parameters.retry_after,再退回 1 秒 */
+async function chunkRetryDelayMs(resp: Response): Promise<number> {
+    const header = Number.parseInt(resp.headers.get('Retry-After') || '');
+    if (Number.isFinite(header) && header >= 0) {
+        return Math.min(header * 1000, 10_000);
+    }
+    try {
+        const body = (await resp.clone().json()) as { parameters?: { retry_after?: number } };
+        const retryAfter = body?.parameters?.retry_after;
+        if (typeof retryAfter === 'number' && retryAfter >= 0) {
+            return Math.min(retryAfter * 1000, 10_000);
+        }
+    } catch {
+        // 响应体不可解析时用默认等待
+    }
+    return 1000;
+}
+
 class MessageContext implements Record<string, any> {
     chat_id: number;
     message_id: number | null = null; // 当前发生的消息，用于后续编辑
@@ -195,20 +218,59 @@ export class MessageSender {
         // 拆分消息后可能导致markdown格式错乱，所以采用纯文本模式发送,不使用任何parse_mode
         chatContext.parse_mode = null;
         let lastMessageResponse: Response | null = null;
+        let firstFailureResponse: Response | null = null;
         const chunks = splitMessageText(message, limit);
+        const failedChunks: number[] = [];
         for (let i = 0; i < chunks.length; i++) {
             if (i > 0) {
                 chatContext.message_id = null;
             }
-            lastMessageResponse = await this.sendMessage(chunks[i], chatContext);
-            if (lastMessageResponse.status !== 200 && !(await isNotModifiedError(lastMessageResponse))) {
-                break;
+            // 逐段容错:单段失败(典型是 429)按 Telegram 建议等待后有限次重试;
+            // 发送抛错(网络层)同样计入重试。仍失败也只记录缺失段、继续发
+            // 后续段,绝不整篇放弃——旧行为是第一段失败就 break,后面的
+            // 内容永远发不出去且无人知晓。
+            let chunkResponse: Response | null = null;
+            let delivered = false;
+            for (let attempt = 0; attempt <= CHUNK_MAX_RETRIES && !delivered; attempt++) {
+                if (attempt > 0) {
+                    await sleepMs(chunkResponse ? await chunkRetryDelayMs(chunkResponse) : 1000);
+                }
+                try {
+                    chunkResponse = await this.sendMessage(chunks[i], chatContext);
+                } catch (e) {
+                    console.error(`[telegram] message chunk ${i + 1}/${chunks.length} attempt ${attempt + 1} threw`, e);
+                    chunkResponse = null;
+                    continue;
+                }
+                delivered = chunkResponse.status === 200 || (await isNotModifiedError(chunkResponse));
             }
+            if (!delivered) {
+                failedChunks.push(i);
+                if (chunkResponse) {
+                    firstFailureResponse ??= chunkResponse;
+                    lastMessageResponse = chunkResponse;
+                }
+                console.error(
+                    `[telegram] message chunk ${i + 1}/${chunks.length} failed after ${CHUNK_MAX_RETRIES + 1} attempts, continuing with remaining chunks`,
+                );
+                continue;
+            }
+            lastMessageResponse = chunkResponse;
         }
-        if (lastMessageResponse === null) {
+        if (lastMessageResponse === null && !failedChunks.length) {
             throw new Error('Send message failed');
         }
-        return lastMessageResponse;
+        if (failedChunks.length) {
+            console.error(
+                `[telegram] long message delivered with missing chunks: ${failedChunks.map(i => i + 1).join(',')} of ${chunks.length}`,
+            );
+            // 有缺失段时把失败状态交回上层,让调用方知道这次投递不完整;
+            // 全部片段都抛错、没有任何响应时合成一个 502
+            return (
+                firstFailureResponse ?? lastMessageResponse ?? new Response('chunk delivery failed', { status: 502 })
+            );
+        }
+        return lastMessageResponse as Response;
     }
 
     sendRawMessage(message: Telegram.SendMessageParams): Promise<Response> {

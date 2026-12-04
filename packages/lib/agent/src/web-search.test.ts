@@ -1,6 +1,7 @@
 import type { CompletionOptions, CompletionResult, LLMClient } from '@chatgpt-telegram-workers/ai';
 import { normalizeConfig } from '@chatgpt-telegram-workers/config';
 import {
+    ANSWER_STALLED_NOTE,
     ANSWER_TRUNCATED_NOTE,
     CONTINUATION_INSTRUCTION,
     chatWithForcedWebSearch,
@@ -634,14 +635,12 @@ describe('length truncation continuation', () => {
     it('continues a length-truncated streamed final round and concatenates the parts', async () => {
         vi.stubGlobal(
             'fetch',
-            vi
-                .fn()
-                .mockResolvedValue(
-                    tavilyResponse({
-                        answer: 'A',
-                        results: [{ title: '天气', url: 'https://example.com', content: '晴' }],
-                    }),
-                ),
+            vi.fn().mockResolvedValue(
+                tavilyResponse({
+                    answer: 'A',
+                    results: [{ title: '天气', url: 'https://example.com', content: '晴' }],
+                }),
+            ),
         );
         let streamCount = 0;
         // consumeTextStream 每累计 30 字符才推送一次,测试文本需足够长才会触发流式展示
@@ -724,5 +723,94 @@ describe('length truncation continuation', () => {
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
         expect(client.completeCalls).toHaveLength(1);
         expect(text).toBe('完整回答');
+    });
+});
+
+describe('stalled / broken stream handling', () => {
+    it('continues once and still finalizes when the streamed round stalls (no new chunks)', async () => {
+        vi.useFakeTimers();
+        try {
+            const part1 = '半截回答'.repeat(10);
+            const part2 = '续写部分'.repeat(10);
+            let streamCount = 0;
+            const client = fakeClient({
+                complete: async () => ({ text: '首轮文本', stopReason: 'stop' }),
+                stream: (options: CompletionOptions) => {
+                    streamCount++;
+                    const count = streamCount;
+                    return (async function* () {
+                        if (count === 1) {
+                            yield part1;
+                            // 上游连接悬挂:再也不吐字、也不断开
+                            await new Promise(() => {});
+                        } else {
+                            yield part2;
+                            options.onStopReason?.('stop');
+                        }
+                    })();
+                },
+            });
+            const promise = chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+            // 推进 60 秒触发无活动看门狗:停滞被中止、走续写轮、最终正常收尾
+            await vi.advanceTimersByTimeAsync(60_000);
+            const text = await promise;
+            expect(client.streamCalls).toHaveLength(2);
+            expect(text).toBe(`${part1}${part2}`);
+            expect(text).not.toContain('未能写完');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('appends the stalled note when the continuation stalls as well', async () => {
+        vi.useFakeTimers();
+        try {
+            const client = fakeClient({
+                complete: async () => ({ text: '首轮文本', stopReason: 'stop' }),
+                stream: () =>
+                    (async function* () {
+                        yield '半截'.repeat(20);
+                        await new Promise(() => {});
+                    })(),
+            });
+            const promise = chatWithWebSearchTool(client, baseOptions, async () => {}, settings, 'tvly-key');
+            await vi.advanceTimersByTimeAsync(120_000);
+            const text = await promise;
+            // 只续写一轮;两轮都停滞则附中断注记,绝不静默交付半截回答
+            expect(client.streamCalls).toHaveLength(2);
+            expect(text).toContain(ANSWER_STALLED_NOTE);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('still runs finalizeAnswer (sources note) when the stream throws mid-way', async () => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValue(
+                tavilyResponse({
+                    answer: 'A',
+                    results: [{ title: '天气', url: 'https://example.com', content: '晴' }],
+                }),
+            ),
+        );
+        const client = fakeClient({
+            complete: async () => ({ text: '', stopReason: 'stop' }),
+            stream: async function* () {
+                yield '开头内容'.repeat(10);
+                throw new Error('upstream boom');
+            },
+        });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            async () => {},
+            settings,
+            'tvly-key',
+            '鹤壁天气',
+        );
+        // 流抛错只保留部分文本,但收尾逻辑仍执行:信息源清单照常附上
+        expect(text).toContain('开头内容');
+        expect(text).toContain('（本回答使用了联网搜索）\n天气：https://example.com');
     });
 });

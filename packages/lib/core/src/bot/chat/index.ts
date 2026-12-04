@@ -36,6 +36,11 @@ async function sendFinalAnswer(sender: MessageSender, answer: string): Promise<R
         await sleep(await retryDelayMs(resp));
         resp = await sender.sendPlainText(answer);
     }
+    if (!resp.ok) {
+        // 最终投递失败绝不静默:留日志供 Observability 排查(多段投递的逐段
+        // 失败细节由 MessageSender 自己记录,这里记整篇的最终状态)
+        console.error(`[chat] final answer delivery failed (status ${resp.status}, length ${answer.length})`);
+    }
     return resp;
 }
 
@@ -121,6 +126,7 @@ export async function chatWithMessage(
         }
         return sendFinalAnswer(sender, answer);
     } catch (e) {
+        console.error(e);
         let errMsg = `Error: ${(e as Error).message}`;
         if (errMsg.length > 2048) {
             // 裁剪错误信息 最长2048

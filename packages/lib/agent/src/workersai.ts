@@ -3,7 +3,7 @@ import type { AppSettings, ChatProviderConfig, ImageProviderConfig } from '@chat
 import type { ChatAgent, ImageAgent } from './types';
 import { createClient, createImageClient, workersCredentials } from '@chatgpt-telegram-workers/ai';
 import { ENV } from '@chatgpt-telegram-workers/config';
-import { chatAbortSignal } from './providers';
+import { ANSWER_STALLED_NOTE, chatAbortSignal } from './providers';
 import { consumeTextStream } from './stream';
 
 /** 传输细节全在 ai 包;这里只负责取绑定/凭据并套用 agent 的流式策略 */
@@ -34,11 +34,18 @@ export function createWorkersChat(provider: ChatProviderConfig, settings: AppSet
             };
             try {
                 if (onStream) {
-                    return await consumeTextStream(
+                    let stalled = false;
+                    const text = await consumeTextStream(
                         client.stream(options),
                         onStream,
                         settings.telegramMinStreamInterval,
+                        {
+                            onInactivityTimeout: () => {
+                                stalled = true;
+                            },
+                        },
                     );
+                    return stalled ? text + ANSWER_STALLED_NOTE : text;
                 }
                 return (await client.complete(options)).text;
             } finally {
