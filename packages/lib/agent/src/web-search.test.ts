@@ -6,8 +6,10 @@ import {
     CONTINUATION_INSTRUCTION,
     chatWithForcedWebSearch,
     chatWithWebSearchTool,
+    formatSearchServiceLabel,
     formatSourcesNote,
     FORCED_SEARCH_TOOL_CALL_ID,
+    stripSearchServiceLabel,
     WEB_SEARCH_FAILED_NOTE,
     WEB_SEARCH_LIMIT_NOTE,
 } from './providers';
@@ -136,7 +138,7 @@ describe('chatWithWebSearchTool', () => {
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
 
         // 文末由代码附信息源清单(注记行 + 「标题：URL」一行)
-        expect(text).toBe('今天晴天,气温 2 到 15 度。\n\n（本回答使用了联网搜索）\n天气：https://example.com');
+        expect(text).toBe('今天晴天,气温 2 到 15 度。\n\n（本回答使用了联网搜索）\n天气：https://example.com\n\n搜索服务：Tavily');
         expect(client.completeCalls).toHaveLength(2);
         // 首轮带 tools,次轮不再带
         expect(client.completeCalls[0].tools?.map(t => t.name)).toEqual(['web_search']);
@@ -156,7 +158,7 @@ describe('chatWithWebSearchTool', () => {
         vi.stubGlobal('fetch', fetchMock);
         const client = fakeClient({ complete: async () => ({ text: '直接回答' }) });
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
-        expect(text).toBe('直接回答');
+        expect(text).toBe('直接回答\n\n搜索服务：未调用');
         expect(client.completeCalls).toHaveLength(1);
         expect(fetchMock).not.toHaveBeenCalled();
     });
@@ -170,7 +172,7 @@ describe('chatWithWebSearchTool', () => {
             },
         });
         const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
-        expect(text).toBe('流式回答');
+        expect(text).toBe('流式回答\n\n搜索服务：未调用');
         expect(client.streamCalls).toHaveLength(1);
         expect(client.streamCalls[0].tools).toBeUndefined();
     });
@@ -185,7 +187,7 @@ describe('chatWithWebSearchTool', () => {
             },
         });
         const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' });
-        expect(text).toBe('带搜索的回答');
+        expect(text).toBe('带搜索的回答\n\n搜索服务：Tavily');
         expect(client.completeCalls).toHaveLength(1);
         expect(client.streamCalls).toHaveLength(1);
         expect(client.streamCalls[0].messages.at(-1)?.role).toBe('tool');
@@ -210,7 +212,7 @@ describe('chatWithWebSearchTool', () => {
         });
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
 
-        expect(text).toBe('两地都是晴天。');
+        expect(text).toBe('两地都是晴天。\n\n搜索服务：Tavily');
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(client.completeCalls).toHaveLength(2);
         const secondMessages = client.completeCalls[1].messages;
@@ -239,7 +241,7 @@ describe('chatWithWebSearchTool', () => {
         });
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
 
-        expect(text).toBe('汇总回答');
+        expect(text).toBe('汇总回答\n\n搜索服务：Tavily');
         expect(fetchMock).toHaveBeenCalledTimes(3);
         const secondMessages = client.completeCalls[1].messages;
         expect(secondMessages).toHaveLength(6);
@@ -253,7 +255,7 @@ describe('chatWithWebSearchTool', () => {
             complete: async (_options, call) => (call === 1 ? toolCallResult : { text: '普通回答' }),
         });
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
-        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}`);
+        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}\n\n搜索服务：Tavily`);
         expect(client.completeCalls).toHaveLength(2);
         // 降级的次轮请求不带工具消息
         expect(client.completeCalls[1].messages).toEqual(baseOptions.messages);
@@ -273,7 +275,7 @@ describe('chatWithForcedWebSearch', () => {
         const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, { tavily: 'tvly-key' }, '鹤壁今天天气');
 
         // 文末由代码附信息源清单(注记行 + 「标题：URL」一行)
-        expect(text).toBe('鹤壁今天晴天,适合出门。\n\n（本回答使用了联网搜索）\n天气：https://example.com/w');
+        expect(text).toBe('鹤壁今天晴天,适合出门。\n\n（本回答使用了联网搜索）\n天气：https://example.com/w\n\n搜索服务：Tavily');
         // 恰好一次 Tavily 搜索,query 即指定问题
         expect(fetchMock).toHaveBeenCalledTimes(1);
         const [url, init] = fetchMock.mock.calls[0];
@@ -308,7 +310,7 @@ describe('chatWithForcedWebSearch', () => {
         });
         const text = await chatWithForcedWebSearch(client, baseOptions, async () => {}, settings, { tavily: 'tvly-key' }, '问题');
 
-        expect(text).toBe('流式最终回答');
+        expect(text).toBe('流式最终回答\n\n搜索服务：Tavily');
         expect(client.completeCalls).toHaveLength(0);
         expect(client.streamCalls).toHaveLength(1);
         expect(client.streamCalls[0].tools).toBeUndefined();
@@ -321,7 +323,7 @@ describe('chatWithForcedWebSearch', () => {
         const client = fakeClient({ complete: async () => ({ text: '普通回答' }) });
         const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, { tavily: 'tvly-key' }, '问题');
 
-        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}`);
+        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}\n\n搜索服务：Tavily`);
         expect(client.completeCalls).toHaveLength(1);
         // 降级请求是原始消息,不带工具交换、也不带 tools
         expect(client.completeCalls[0].messages).toEqual(baseOptions.messages);
@@ -440,7 +442,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
         expect(followMessages.at(-1)?.content).toContain('上海雨。');
         // 最终文本无 DSML 残留,文末清单含两次搜索的信息源(按注入顺序)
         expect(text).toBe(
-            '两地天气已确认。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n上海天气网：https://example.com/sh',
+            '两地天气已确认。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n上海天气网：https://example.com/sh\n\n搜索服务：Tavily',
         );
         expect(text).not.toContain('DSML');
         // 流式中途编辑从未把 DSML 推给用户
@@ -496,7 +498,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
         expect(client.streamCalls).toHaveLength(2);
         // 重复 URL 只出现一次,无标题来源只写 URL
         expect(text).toBe(
-            '介绍与对比如下。\n\n（本回答使用了联网搜索）\n智谱官网：https://example.com/zhipu\n发布报道：https://example.com/news\nhttps://example.com/oa',
+            '介绍与对比如下。\n\n（本回答使用了联网搜索）\n智谱官网：https://example.com/zhipu\n发布报道：https://example.com/news\nhttps://example.com/oa\n\n搜索服务：Tavily',
         );
         expect(text).not.toContain('DSML');
     });
@@ -531,7 +533,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
         expect(fetchMock).toHaveBeenCalledTimes(3);
         expect(client.streamCalls).toHaveLength(2);
         expect(client.streamCalls[1].messages.at(-1)?.content).toBe(WEB_SEARCH_LIMIT_NOTE);
-        expect(text).toBe('汇总完成。');
+        expect(text).toBe('汇总完成。\n\n搜索服务：Tavily');
         expect(text).not.toContain('DSML');
     });
 
@@ -568,7 +570,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
         expect(fetchMock).toHaveBeenCalledTimes(2);
         expect(client.completeCalls).toHaveLength(3);
         expect(text).toBe(
-            '两地都确认了。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n上海天气网：https://example.com/sh',
+            '两地都确认了。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n上海天气网：https://example.com/sh\n\n搜索服务：Tavily',
         );
     });
 
@@ -607,7 +609,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
         );
 
         expect(fetchMock).toHaveBeenCalledTimes(2);
-        expect(text).toBe('已尽力回答。\n\n（本回答使用了联网搜索）\n鹤壁天气：https://example.com/hb');
+        expect(text).toBe('已尽力回答。\n\n（本回答使用了联网搜索）\n鹤壁天气：https://example.com/hb\n\n搜索服务：Tavily');
         expect(text).not.toContain('联网搜索失败');
         expect(text).not.toContain('DSML');
     });
@@ -637,7 +639,7 @@ describe('DSML follow-up searches in no-tools rounds', () => {
         // 没走结构化调用、流式回答里喊出 DSML:被检出并真正执行,而不是只清除
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(client.streamCalls).toHaveLength(2);
-        expect(text).toBe('北京今天晴。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj');
+        expect(text).toBe('北京今天晴。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n\n搜索服务：Tavily');
         expect(text).not.toContain('DSML');
     });
 });
@@ -689,7 +691,7 @@ describe('length truncation continuation', () => {
         expect(contMessages.at(-2)).toMatchObject({ role: 'assistant', content: part1 });
         expect(contMessages.at(-1)).toMatchObject({ role: 'user', content: CONTINUATION_INSTRUCTION });
         // 两段拼接为完整回答,后附信息源清单,无截断注记
-        expect(text).toBe(`${part1}${part2}\n\n（本回答使用了联网搜索）\n天气：https://example.com`);
+        expect(text).toBe(`${part1}${part2}\n\n（本回答使用了联网搜索）\n天气：https://example.com\n\n搜索服务：Tavily`);
         expect(text).not.toContain('未能写完');
         // 流式展示是拼上前文的(不「重开」):最后一次推送包含拼接后的全文
         expect(streamed.length).toBeGreaterThan(0);
@@ -724,7 +726,7 @@ describe('length truncation continuation', () => {
             role: 'user',
             content: CONTINUATION_INSTRUCTION,
         });
-        expect(text).toBe('半截续写');
+        expect(text).toBe('半截续写\n\n搜索服务：未调用');
     });
 
     it('does not continue when the answer ends normally', async () => {
@@ -733,7 +735,7 @@ describe('length truncation continuation', () => {
         });
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tvly-key' });
         expect(client.completeCalls).toHaveLength(1);
-        expect(text).toBe('完整回答');
+        expect(text).toBe('完整回答\n\n搜索服务：未调用');
     });
 });
 
@@ -766,7 +768,7 @@ describe('stalled / broken stream handling', () => {
             await vi.advanceTimersByTimeAsync(60_000);
             const text = await promise;
             expect(client.streamCalls).toHaveLength(2);
-            expect(text).toBe(`${part1}${part2}`);
+            expect(text).toBe(`${part1}${part2}\n\n搜索服务：未调用`);
             expect(text).not.toContain('未能写完');
         } finally {
             vi.useRealTimers();
@@ -1017,7 +1019,7 @@ describe('dual-engine chat pipeline', () => {
         });
         const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tk', exa: 'ek' });
         expect(text).toBe(
-            '因为瑞利散射。\n\n（本回答使用了联网搜索）\nExa 结果一：https://example.com/exa1\nExa 结果二：https://example.com/exa2',
+            '因为瑞利散射。\n\n（本回答使用了联网搜索）\nExa 结果一：https://example.com/exa1\nExa 结果二：https://example.com/exa2\n\n搜索服务：Exa',
         );
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(`${fetchMock.mock.calls[0][0]}`).toContain('api.exa.ai');
@@ -1064,7 +1066,7 @@ describe('dual-engine chat pipeline', () => {
             undefined,
             'exa',
         );
-        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}\n（可改用 /tavily <问题> 重试）`);
+        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}\n（可改用 /tavily <问题> 重试）\n\n搜索服务：Exa`);
         // 只打了 Exa 一次, Tavily 从未被调用
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(`${fetchMock.mock.calls[0][0]}`).toContain('api.exa.ai');
@@ -1089,5 +1091,196 @@ describe('dual-engine chat pipeline', () => {
         expect(text).toContain('T1：https://t.example');
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(`${fetchMock.mock.calls[0][0]}`).toContain('api.tavily.com');
+    });
+});
+
+describe('search service label (文末搜索服务标注)', () => {
+    describe('formatSearchServiceLabel / stripSearchServiceLabel', () => {
+        it('maps the invoked-engine set to the four fixed label lines', () => {
+            expect(formatSearchServiceLabel(new Set())).toBe('搜索服务：未调用');
+            expect(formatSearchServiceLabel(new Set(['tavily']))).toBe('搜索服务：Tavily');
+            expect(formatSearchServiceLabel(new Set(['exa']))).toBe('搜索服务：Exa');
+            // 双引擎顺序固定为 Exa + Tavily,与集合插入顺序无关
+            expect(formatSearchServiceLabel(new Set(['tavily', 'exa']))).toBe('搜索服务：Exa + Tavily');
+            expect(formatSearchServiceLabel(new Set(['exa', 'tavily']))).toBe('搜索服务：Exa + Tavily');
+        });
+
+        it('strips a trailing label line but leaves other text untouched', () => {
+            expect(stripSearchServiceLabel('正文\n\n搜索服务：Exa')).toBe('正文');
+            expect(stripSearchServiceLabel('搜索服务：Tavily')).toBe('');
+            expect(stripSearchServiceLabel('正文\n搜索服务：未调用\n')).toBe('正文');
+            // 标注字样不在末尾行时不动
+            expect(stripSearchServiceLabel('搜索服务：Exa\n后续正文')).toBe('搜索服务：Exa\n后续正文');
+            // 末尾行不完全一致(多一个句号)不动
+            expect(stripSearchServiceLabel('正文\n搜索服务：Exa。')).toBe('正文\n搜索服务：Exa。');
+            expect(stripSearchServiceLabel('普通正文')).toBe('普通正文');
+        });
+    });
+
+    describe('onEngineInvoked tracking in searchWebWithSources', () => {
+        it('records only the primary engine on success', async () => {
+            const invoked: string[] = [];
+            const fetchMock = engineFetchStub({ exa: async () => exaResponse(EXA_RESULT_BODY) });
+            await searchWebWithSources(
+                '为什么天空是蓝色的',
+                { tavily: 'tk', exa: 'ek' },
+                { fetchFn: fetchMock as any, onEngineInvoked: engine => invoked.push(engine) },
+            );
+            expect(invoked).toEqual(['exa']);
+        });
+
+        it('records both engines in invocation order on failover, even when both fail', async () => {
+            const invoked: string[] = [];
+            const fetchMock = engineFetchStub({
+                tavily: async () => {
+                    throw new Error('tavily down');
+                },
+                exa: async () => {
+                    throw new Error('exa down');
+                },
+            });
+            await expect(
+                searchWebWithSources(
+                    '今天天气',
+                    { tavily: 'tk', exa: 'ek' },
+                    { fetchFn: fetchMock as any, onEngineInvoked: engine => invoked.push(engine) },
+                ),
+            ).rejects.toThrow();
+            // 抛错路径没有返回值,两个引擎的调用只能靠回调带出
+            expect(invoked).toEqual(['tavily', 'exa']);
+        });
+
+        it('records only the forced engine when an engine is forced', async () => {
+            const invoked: string[] = [];
+            const fetchMock = engineFetchStub({
+                tavily: async () => tavilyResponse({ answer: 'T', results: [] }),
+            });
+            await searchWebWithSources(
+                '为什么天空是蓝色的',
+                { tavily: 'tk', exa: 'ek' },
+                { preference: 'tavily', fetchFn: fetchMock as any, onEngineInvoked: engine => invoked.push(engine) },
+            );
+            expect(invoked).toEqual(['tavily']);
+        });
+    });
+
+    it('labels a failover answer Exa + Tavily, after the sources note, as the last line', async () => {
+        const fetchMock = engineFetchStub({
+            tavily: async () => {
+                throw new Error('tavily down');
+            },
+            exa: async () => exaResponse(EXA_RESULT_BODY),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const client = fakeClient({ complete: async () => ({ text: '综合回答' }) });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            null,
+            settings,
+            { tavily: 'tk', exa: 'ek' },
+            '今天有什么新闻',
+        );
+        // 首选 Tavily 被实际调用过(失败)、Exa 出结果:标双引擎,与谁出结果无关
+        expect(text).toBe(
+            '综合回答\n\n（本回答使用了联网搜索）\nExa 结果一：https://example.com/exa1\nExa 结果二：https://example.com/exa2\n\n搜索服务：Exa + Tavily',
+        );
+        expect(text.split('\n').at(-1)).toBe('搜索服务：Exa + Tavily');
+        expect(text.indexOf('搜索服务：')).toBeGreaterThan(text.indexOf('（本回答使用了联网搜索）'));
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('gives only the label when a search ran but returned zero sources (no fabricated links)', async () => {
+        // Tavily 只回 answer、无 results 条目:搜索真实执行,但零信息源
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(tavilyResponse({ answer: 'A', results: [] })));
+        const client = fakeClient({ complete: async () => ({ text: '简短回答' }) });
+        const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, { tavily: 'tk' }, '某个冷门问题');
+        expect(text).toBe('简短回答\n\n搜索服务：Tavily');
+        expect(text).not.toContain('（本回答使用了联网搜索）');
+        expect(text).not.toContain('http');
+    });
+
+    it('labels a forced /exa answer with Exa only', async () => {
+        const fetchMock = engineFetchStub({ exa: async () => exaResponse(EXA_RESULT_BODY) });
+        vi.stubGlobal('fetch', fetchMock);
+        const client = fakeClient({ complete: async () => ({ text: 'Exa 回答' }) });
+        const text = await chatWithForcedWebSearch(
+            client,
+            baseOptions,
+            null,
+            settings,
+            { tavily: 'tk', exa: 'ek' },
+            '某个问题',
+            undefined,
+            'exa',
+        );
+        expect(text).toBe(
+            'Exa 回答\n\n（本回答使用了联网搜索）\nExa 结果一：https://example.com/exa1\nExa 结果二：https://example.com/exa2\n\n搜索服务：Exa',
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('accumulates engines across rounds: tool round on Tavily + DSML follow-up on Exa', async () => {
+        const fetchMock = engineFetchStub({
+            tavily: async () =>
+                tavilyResponse({
+                    answer: '北京晴。',
+                    results: [{ title: '北京天气网', url: 'https://example.com/bj', content: '晴' }],
+                }),
+            exa: async () =>
+                exaResponse({ results: [{ title: '散射原理', url: 'https://example.com/scatter', text: '瑞利散射' }] }),
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        let streamCount = 0;
+        const client = fakeClient({
+            complete: async () => toolCallResult,
+            stream: async function* () {
+                streamCount++;
+                if (streamCount === 1) {
+                    yield dsmlSpacedSlash('为什么天空是蓝色的');
+                } else {
+                    yield '天气和原理都确认了。';
+                }
+            },
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, async () => {}, settings, { tavily: 'tk', exa: 'ek' });
+        // 首轮工具调用走 Tavily(天气),DSML 追加轮走 Exa(研究类):集合跨轮累计
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(text).toBe(
+            '天气和原理都确认了。\n\n（本回答使用了联网搜索）\n北京天气网：https://example.com/bj\n散射原理：https://example.com/scatter\n\n搜索服务：Exa + Tavily',
+        );
+    });
+
+    describe('model-imitated labels are stripped and corrected', () => {
+        it('replaces a fake Exa label with the real Tavily label when only Tavily ran', async () => {
+            vi.stubGlobal(
+                'fetch',
+                vi.fn().mockResolvedValue(
+                    tavilyResponse({
+                        answer: '晴,2-15℃。',
+                        results: [{ title: '天气', url: 'https://example.com', content: '晴天' }],
+                    }),
+                ),
+            );
+            const client = fakeClient({
+                complete: async (_options, call) =>
+                    call === 1 ? toolCallResult : { text: '今天晴天。\n\n搜索服务：Exa' },
+            });
+            const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tk', exa: 'ek' });
+            // 仿写行先被剥掉(不夹在正文与清单之间),全文只有代码追加的一行标注
+            expect(text).toBe('今天晴天。\n\n（本回答使用了联网搜索）\n天气：https://example.com\n\n搜索服务：Tavily');
+            expect(text.match(/搜索服务：/g)).toHaveLength(1);
+            expect(text).not.toContain('搜索服务：Exa');
+        });
+
+        it('replaces a fake label with 未调用 when no search ran at all', async () => {
+            const fetchMock = vi.fn();
+            vi.stubGlobal('fetch', fetchMock);
+            const client = fakeClient({ complete: async () => ({ text: '普通回答\n\n搜索服务：Tavily' }) });
+            const text = await chatWithWebSearchTool(client, baseOptions, null, settings, { tavily: 'tk', exa: 'ek' });
+            expect(text).toBe('普通回答\n\n搜索服务：未调用');
+            expect(text.match(/搜索服务：/g)).toHaveLength(1);
+            expect(fetchMock).not.toHaveBeenCalled();
+        });
     });
 });

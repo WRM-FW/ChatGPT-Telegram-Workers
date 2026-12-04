@@ -64,15 +64,19 @@ export const CONTINUATION_INSTRUCTION =
  * 上限(双引擎合并计数,故障转移是同一次调用内部的重试、不另占名额),
  * 所有阶段合并计数(强制搜索本身占 1 次);信息源按注入顺序收集,
  * 收尾时按 URL 去重后附到回答末尾。
+ * enginesUsed 累计「实际向其发起过请求的引擎」(口径见文末标注一节):
+ * 由 searchWebWithSources 的 onEngineInvoked 回调逐次带入,跨轮共享同一
+ * 集合——故障转移时两个引擎都会记入,与最终哪个引擎出结果无关。
  */
 interface SearchSession {
     executed: number;
     failed: number;
     sources: WebSearchSource[];
+    enginesUsed: Set<SearchEngine>;
 }
 
 function createSearchSession(): SearchSession {
-    return { executed: 0, failed: 0, sources: [] };
+    return { executed: 0, failed: 0, sources: [], enginesUsed: new Set() };
 }
 
 /** 把本轮信息源格式化为文末清单:注记行 + 每条一行「标题：URL」(无标题只写 URL),按 URL 去重保序 */
@@ -95,17 +99,88 @@ export function formatSourcesNote(sources: WebSearchSource[]): string {
 /**
  * 收尾:本轮有可用信息源 → 附信息源清单;实际搜索全部失败 → 附失败注记;
  * 其余情况(没搜过/只有上限跳过)原样返回。
+ * 进入收尾前先剥掉正文末尾的仿写标注行(见 stripSearchServiceLabel):
+ * 清单/注记都拼在正文之后,仿写行不先剥掉就会夹在正文与清单之间冒充
+ * 代码标注。
  */
 function finalizeAnswer(text: string, session: SearchSession): string {
+    const body = stripSearchServiceLabel(text);
     const note = formatSourcesNote(session.sources);
     if (note) {
-        const body = text.trimEnd();
-        return body ? `${body}\n\n${note}` : note;
+        const trimmed = body.trimEnd();
+        return trimmed ? `${trimmed}\n\n${note}` : note;
     }
     if (session.executed > 0 && session.failed === session.executed) {
-        return text + WEB_SEARCH_FAILED_NOTE;
+        return body + WEB_SEARCH_FAILED_NOTE;
     }
-    return text;
+    return body;
+}
+
+// ---------------------------------------------------------------------------
+// 文末「搜索服务」标注(用户 2026-12-05 定规):每次聊天回答的最末尾由代码
+// 确定性追加一行,标明本次回答实际调用过的联网搜索服务。口径:按「实际
+// 发起过的引擎请求」计——auto 故障转移时两个引擎都被调用过,标 Exa +
+// Tavily(与最终哪个引擎出结果无关);强制命令只标对应单个引擎;模型没
+// 触发搜索则标未调用。标注是回答尾部文本的一部分(排在信息源清单之后),
+// 随既有渐进定稿/队列续跑分段机制走,只出现一次。
+// ---------------------------------------------------------------------------
+
+/** 四种合法标注行(用户定版字样,不得改动) */
+const SEARCH_SERVICE_LABEL_LINES: ReadonlySet<string> = new Set([
+    '搜索服务：Exa',
+    '搜索服务：Tavily',
+    '搜索服务：Exa + Tavily',
+    '搜索服务：未调用',
+]);
+
+/** 按本轮实际调用过的引擎集合生成标注行(双引擎时顺序固定为 Exa + Tavily) */
+export function formatSearchServiceLabel(enginesUsed: ReadonlySet<SearchEngine>): string {
+    const exa = enginesUsed.has('exa');
+    const tavily = enginesUsed.has('tavily');
+    if (exa && tavily) {
+        return '搜索服务：Exa + Tavily';
+    }
+    if (exa) {
+        return '搜索服务：Exa';
+    }
+    if (tavily) {
+        return '搜索服务：Tavily';
+    }
+    return '搜索服务：未调用';
+}
+
+/**
+ * 剥掉文本末尾一行与四种合法标注完全一致的文本(连同其前后的空白)。
+ * 动机:带标注的旧回答会存进历史,模型可能照着仿写一行假标注——最终
+ * 回答里只允许代码追加的那一行存在,且内容以代码追踪的引擎集合为准。
+ * 末尾不是标注行时原样返回(不裁剪正文)。
+ */
+export function stripSearchServiceLabel(text: string): string {
+    const trimmed = text.trimEnd();
+    const newline = trimmed.lastIndexOf('\n');
+    const lastLine = newline >= 0 ? trimmed.slice(newline + 1) : trimmed;
+    if (!SEARCH_SERVICE_LABEL_LINES.has(lastLine)) {
+        return text;
+    }
+    return newline >= 0 ? trimmed.slice(0, newline).trimEnd() : '';
+}
+
+/**
+ * 在已组装好的回答(正文 + 信息源清单/失败注记)最末尾追加标注行:
+ * 先剥掉末尾可能残留的仿写标注,再统一追加代码追踪出的那一行,
+ * 保证全文有且只有一行标注、且恒为最后一行。
+ * (不导出:参数类型 SearchSession 是文件内接口,导出会触发声明生成报错;
+ * 对外可测的纯函数是 formatSearchServiceLabel / stripSearchServiceLabel。)
+ */
+function appendSearchServiceLabel(text: string, session: SearchSession): string {
+    const body = stripSearchServiceLabel(text).trimEnd();
+    const label = formatSearchServiceLabel(session.enginesUsed);
+    return body ? `${body}\n\n${label}` : label;
+}
+
+/** 收尾全流程:finalizeAnswer 附清单/注记后,再在全文最末尾附搜索服务标注 */
+function finishAnswer(text: string, session: SearchSession): string {
+    return appendSearchServiceLabel(finalizeAnswer(text, session), session);
 }
 
 /** 逐个执行 web_search 调用并收集信息源;超出整轮上限的调用回上限提示,不真正搜索 */
@@ -128,7 +203,12 @@ async function executeSearchCalls(
             if (!query) {
                 throw new Error('web_search called without a query');
             }
-            const result = await searchWebWithSources(query, searchKeys, { preference, signal });
+            const result = await searchWebWithSources(query, searchKeys, {
+                preference,
+                signal,
+                // 引擎调用逐次记入本轮会话(含转移与抛错路径),供文末标注
+                onEngineInvoked: engine => session.enginesUsed.add(engine),
+            });
             session.sources.push(...result.sources);
             contents.push(result.text);
         } catch {
@@ -313,7 +393,7 @@ async function produceAnswer(
  * assistant(tool_calls) + 每调用一条 tool(结果)追加后发第 2 次请求生成最终
  * 回答(不再带 tools)。最终回答若以 DSML 文本追加搜索,同样执行一轮追加搜索。
  * 实际执行的搜索全部失败时降级为普通回答并在末尾加注记;本轮用到搜索结果时
- * 由 finalizeAnswer 在文末附信息源清单。
+ * 由 finalizeAnswer 在文末附信息源清单,最后由 finishAnswer 附搜索服务标注。
  */
 export async function chatWithWebSearchTool(
     client: LLMClient,
@@ -331,7 +411,7 @@ export async function chatWithWebSearchTool(
         // (流式回答仍经 produceAnswer 做 DSML 提取/清除与追加搜索)
         if (onStream) {
             const { text } = await produceAnswer(client, options, onStream, settings, session, searchKeys, true, true, guard);
-            return finalizeAnswer(text, session);
+            return finishAnswer(text, session);
         }
         if (isLengthStopReason(first.stopReason)) {
             // 非流式首轮就被长度截断:续写一轮再收尾(续写轮仍被截断时 produceAnswer 内部附注记);
@@ -354,13 +434,13 @@ export async function chatWithWebSearchTool(
                     false,
                     false,
                 );
-                return finalizeAnswer(first.text + cont.text.replace(/^\s+/, ''), session);
+                return finishAnswer(first.text + cont.text.replace(/^\s+/, ''), session);
             } catch (e) {
                 console.error(e);
-                return finalizeAnswer(first.text + ANSWER_TRUNCATED_NOTE, session);
+                return finishAnswer(first.text + ANSWER_TRUNCATED_NOTE, session);
             }
         }
-        return finalizeAnswer(first.text, session);
+        return finishAnswer(first.text, session);
     }
 
     const toolContents = await executeSearchCalls(session, searchCalls, searchKeys, options.signal);
@@ -368,7 +448,7 @@ export async function chatWithWebSearchTool(
         // 实际执行的搜索全部失败:降级为普通回答(收尾时 finalizeAnswer 附失败注记;
         // 若降级回答里又检出 DSML 调用并搜成功,则改为附信息源清单)
         const { text } = await produceAnswer(client, options, onStream, settings, session, searchKeys, true, true, guard);
-        return finalizeAnswer(text, session);
+        return finishAnswer(text, session);
     }
     const toolMessages: Message[] = [
         { role: 'assistant', content: first.text, toolCalls: searchCalls },
@@ -389,7 +469,7 @@ export async function chatWithWebSearchTool(
         true,
         guard,
     );
-    return finalizeAnswer(text, session);
+    return finishAnswer(text, session);
 }
 
 /** 强制搜索注入的合成 tool call 的固定 id(无上游调用与之对应) */
@@ -402,8 +482,9 @@ export const FORCED_SEARCH_TOOL_CALL_ID = 'call_forced_search';
  * 追加到消息末尾,再发一次不带 tools 的请求(流式场景走流式)让模型基于结果
  * 写最终回答。模型若对已注入结果不满足、在补全里以 DSML 文本追加搜索,
  * produceAnswer 会检出并真正执行(受整轮上限约束)后再补一轮。文末信息源
- * 清单由 finalizeAnswer 确定性追加;强制搜索失败时降级为普通回答 +
- * 末尾 WEB_SEARCH_FAILED_NOTE 注记。
+ * 清单由 finalizeAnswer 确定性追加、搜索服务标注由 finishAnswer 附在
+ * 全文最末尾(强制失败的改用提示也排在标注之前);强制搜索失败时降级为
+ * 普通回答 + 末尾 WEB_SEARCH_FAILED_NOTE 注记。
  * preference='auto'(/search)时走双引擎路由 + 故障转移;指定单个引擎
  * (/exa、/tavily)时整轮只用该引擎、不转移,失败注记后若另一引擎可用
  * 再附一句改用提示。
@@ -422,7 +503,11 @@ export async function chatWithForcedWebSearch(
     session.executed++;
     let result: string;
     try {
-        const searched = await searchWebWithSources(query, searchKeys, { preference, signal: options.signal });
+        const searched = await searchWebWithSources(query, searchKeys, {
+            preference,
+            signal: options.signal,
+            onEngineInvoked: engine => session.enginesUsed.add(engine),
+        });
         result = searched.text;
         session.sources.push(...searched.sources);
     } catch {
@@ -443,10 +528,11 @@ export async function chatWithForcedWebSearch(
         if (preference !== 'auto' && finalized.includes(WEB_SEARCH_FAILED_NOTE)) {
             const other: SearchEngine = preference === 'exa' ? 'tavily' : 'exa';
             if (isEngineAvailable(other, searchKeys)) {
-                return finalized + FORCED_ENGINE_FAILURE_HINTS[preference];
+                // 改用提示排在失败注记之后、标注之前:标注恒为全文最后一行
+                return appendSearchServiceLabel(finalized + FORCED_ENGINE_FAILURE_HINTS[preference], session);
             }
         }
-        return finalized;
+        return appendSearchServiceLabel(finalized, session);
     }
     const call: ToolCall = {
         id: FORCED_SEARCH_TOOL_CALL_ID,
@@ -469,7 +555,7 @@ export async function chatWithForcedWebSearch(
         guard,
         preference,
     );
-    return finalizeAnswer(text, session);
+    return finishAnswer(text, session);
 }
 
 /** 走 HTTP 客户端的聊天协议(workers 有独立入口) */

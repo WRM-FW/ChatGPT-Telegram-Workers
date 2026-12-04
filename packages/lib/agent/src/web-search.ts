@@ -387,6 +387,9 @@ async function runEngineSearch(
  * 自动改用另一可用引擎重试一次,两边都失败/都空才抛错(调用方据此走失败
  * 注记)。强制指定引擎时只打该引擎,失败/空结果直接抛错、不转移。
  * 引擎选择与每次转移都打日志(engine= / failover=)。
+ * onEngineInvoked 在每次真正向某引擎发起请求之前回调(首选与转移各一次,
+ * 失败/空结果也算已发起):调用方据此累计「本轮实际调用过的引擎集合」,
+ * 供文末搜索服务标注使用——抛错路径没有返回值,集合只能靠回调带出。
  */
 export async function searchWebWithSources(
     query: string,
@@ -395,6 +398,7 @@ export async function searchWebWithSources(
         preference?: SearchEnginePreference;
         fetchFn?: typeof fetch;
         signal?: AbortSignal;
+        onEngineInvoked?: (engine: SearchEngine) => void;
     } = {},
 ): Promise<WebSearchResult> {
     const preference = options.preference ?? 'auto';
@@ -409,6 +413,7 @@ export async function searchWebWithSources(
     }
     console.log(`[web-search] engine=${primary} preference=${preference} query=${JSON.stringify(query)}`);
     try {
+        options.onEngineInvoked?.(primary);
         const result = await runEngineSearch(primary, query, keys, fetchFn, options.signal);
         if (!isEmptySearchResult(result)) {
             return { ...result, engine: primary };
@@ -429,6 +434,7 @@ export async function searchWebWithSources(
     if (!isEngineAvailable(fallback, keys)) {
         throw new Error(`${primary} search failed and fallback engine ${fallback} is not configured`);
     }
+    options.onEngineInvoked?.(fallback);
     const result = await runEngineSearch(fallback, query, keys, fetchFn, options.signal);
     if (isEmptySearchResult(result)) {
         throw new Error(`both search engines returned no results (primary=${primary}, fallback=${fallback})`);

@@ -290,7 +290,7 @@ describe('chatWithMessage final delivery retry', () => {
         await handleUpdate(TOKEN, update);
         // 第一次最终编辑被 429 拒绝后重试成功,全文落上(旧行为:静默放弃,消息残留流式半截文本)
         expect(editAttempts).toBe(2);
-        expect(edits).toEqual(['最终回答文本', '最终回答文本']);
+        expect(edits).toEqual(['最终回答文本\n\n搜索服务：未调用', '最终回答文本\n\n搜索服务：未调用']);
     });
 });
 
@@ -435,7 +435,7 @@ describe('Telegram request timeout hardening', () => {
             await handleUpdate('123:ABC', update);
             // 前 12 次编辑全失败后,兜底纯文本单发(第 13 次)把全文送达
             expect(edits).toHaveLength(13);
-            expect(edits.at(-1)).toBe('最终回答文本');
+            expect(edits.at(-1)).toBe('最终回答文本\n\n搜索服务：未调用');
             expect(errorSpy.mock.calls.flat().join(' ')).toContain('plain-text fallback');
         } finally {
             errorSpy.mockRestore();
