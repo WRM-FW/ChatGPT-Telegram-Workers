@@ -1,6 +1,12 @@
 import type { CompletionOptions, CompletionResult, LLMClient } from '@chatgpt-telegram-workers/ai';
 import { normalizeConfig } from '@chatgpt-telegram-workers/config';
-import { chatWithWebSearchTool, WEB_SEARCH_FAILED_NOTE } from './providers';
+import {
+    chatWithForcedWebSearch,
+    chatWithWebSearchTool,
+    FORCED_SEARCH_TOOL_CALL_ID,
+    WEB_SEARCH_FAILED_NOTE,
+    WEB_SEARCH_LIMIT_NOTE,
+} from './providers';
 import { formatTavilyResults, parseWebSearchQuery, searchTavily } from './web-search';
 
 const settings = normalizeConfig({}).settings;
@@ -170,6 +176,62 @@ describe('chatWithWebSearchTool', () => {
         expect(client.streamCalls[0].messages.at(-1)?.role).toBe('tool');
     });
 
+    it('executes every web_search call of a multi-call round and appends one tool result per call', async () => {
+        const fetchMock = vi.fn().mockImplementation(async (_url: string, init: any) => {
+            const { query } = JSON.parse(init.body);
+            return tavilyResponse({ answer: `结果:${query}`, results: [] });
+        });
+        vi.stubGlobal('fetch', fetchMock);
+        const multiCallResult: CompletionResult = {
+            text: '',
+            stopReason: 'tool_calls',
+            toolCalls: [
+                { id: 'call_1', name: 'web_search', arguments: '{"query":"北京天气"}' },
+                { id: 'call_2', name: 'web_search', arguments: '{"query":"上海天气"}' },
+            ],
+        };
+        const client = fakeClient({
+            complete: async (_options, call) => (call === 1 ? multiCallResult : { text: '两地都是晴天。' }),
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+
+        expect(text).toBe('两地都是晴天。');
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(client.completeCalls).toHaveLength(2);
+        const secondMessages = client.completeCalls[1].messages;
+        expect(secondMessages).toHaveLength(4);
+        expect(secondMessages[1].toolCalls).toEqual(multiCallResult.toolCalls);
+        expect(secondMessages[2]).toMatchObject({ role: 'tool', toolCallId: 'call_1' });
+        expect(secondMessages[2].content).toContain('结果:北京天气');
+        expect(secondMessages[3]).toMatchObject({ role: 'tool', toolCallId: 'call_2' });
+        expect(secondMessages[3].content).toContain('结果:上海天气');
+    });
+
+    it('caps executed searches at 3 per round and answers excess calls with the limit note', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(tavilyResponse({ answer: 'A', results: [] }));
+        vi.stubGlobal('fetch', fetchMock);
+        const fourCallResult: CompletionResult = {
+            text: '',
+            stopReason: 'tool_calls',
+            toolCalls: [1, 2, 3, 4].map(i => ({
+                id: `call_${i}`,
+                name: 'web_search',
+                arguments: `{"query":"q${i}"}`,
+            })),
+        };
+        const client = fakeClient({
+            complete: async (_options, call) => (call === 1 ? fourCallResult : { text: '汇总回答' }),
+        });
+        const text = await chatWithWebSearchTool(client, baseOptions, null, settings, 'tvly-key');
+
+        expect(text).toBe('汇总回答');
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        const secondMessages = client.completeCalls[1].messages;
+        expect(secondMessages).toHaveLength(6);
+        expect(secondMessages.at(-1)).toMatchObject({ role: 'tool', toolCallId: 'call_4' });
+        expect(secondMessages.at(-1)?.content).toBe(WEB_SEARCH_LIMIT_NOTE);
+    });
+
     it('degrades to a plain answer with a note when Tavily fails', async () => {
         vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')));
         const client = fakeClient({
@@ -180,5 +242,73 @@ describe('chatWithWebSearchTool', () => {
         expect(client.completeCalls).toHaveLength(2);
         // 降级的次轮请求不带工具消息
         expect(client.completeCalls[1].messages).toEqual(baseOptions.messages);
+    });
+});
+
+describe('chatWithForcedWebSearch', () => {
+    it('searches Tavily exactly once with the given query and injects the tool exchange without tools', async () => {
+        const fetchMock = vi.fn().mockResolvedValue(
+            tavilyResponse({
+                answer: '鹤壁今天晴天。',
+                results: [{ title: '天气', url: 'https://example.com/w', content: '晴' }],
+            }),
+        );
+        vi.stubGlobal('fetch', fetchMock);
+        const client = fakeClient({ complete: async () => ({ text: '鹤壁今天晴天,适合出门。' }) });
+        const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, 'tvly-key', '鹤壁今天天气');
+
+        expect(text).toBe('鹤壁今天晴天,适合出门。');
+        // 恰好一次 Tavily 搜索,query 即指定问题
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        const [url, init] = fetchMock.mock.calls[0];
+        expect(url).toBe('https://api.tavily.com/search');
+        expect(JSON.parse(init.body).query).toBe('鹤壁今天天气');
+        expect(JSON.parse(init.body).max_results).toBe(3);
+        // 只发一次补全请求,不带 tools,消息末尾是 assistant(tool_calls) + tool(结果)
+        expect(client.completeCalls).toHaveLength(1);
+        const request = client.completeCalls[0];
+        expect(request.tools).toBeUndefined();
+        expect(request.messages).toHaveLength(3);
+        expect(request.messages[0]).toEqual(baseOptions.messages[0]);
+        expect(request.messages[1].role).toBe('assistant');
+        expect(request.messages[1].toolCalls).toEqual([
+            { id: FORCED_SEARCH_TOOL_CALL_ID, name: 'web_search', arguments: '{"query":"鹤壁今天天气"}' },
+        ]);
+        expect(request.messages[2].role).toBe('tool');
+        expect(request.messages[2].toolCallId).toBe(FORCED_SEARCH_TOOL_CALL_ID);
+        expect(request.messages[2].content).toContain('鹤壁今天晴天。');
+    });
+
+    it('streams the final answer after the forced search', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue(tavilyResponse({ answer: '搜索答案', results: [] })));
+        const client = fakeClient({
+            complete: async () => {
+                throw new Error('complete not expected in stream mode');
+            },
+            stream: async function* () {
+                yield '流式';
+                yield '最终回答';
+            },
+        });
+        const text = await chatWithForcedWebSearch(client, baseOptions, async () => {}, settings, 'tvly-key', '问题');
+
+        expect(text).toBe('流式最终回答');
+        expect(client.completeCalls).toHaveLength(0);
+        expect(client.streamCalls).toHaveLength(1);
+        expect(client.streamCalls[0].tools).toBeUndefined();
+        expect(client.streamCalls[0].messages.at(-1)?.role).toBe('tool');
+        expect(client.streamCalls[0].messages.at(-1)?.content).toContain('搜索答案');
+    });
+
+    it('degrades to a plain answer with the failure note when Tavily fails', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network down')));
+        const client = fakeClient({ complete: async () => ({ text: '普通回答' }) });
+        const text = await chatWithForcedWebSearch(client, baseOptions, null, settings, 'tvly-key', '问题');
+
+        expect(text).toBe(`普通回答${WEB_SEARCH_FAILED_NOTE}`);
+        expect(client.completeCalls).toHaveLength(1);
+        // 降级请求是原始消息,不带工具交换、也不带 tools
+        expect(client.completeCalls[0].messages).toEqual(baseOptions.messages);
+        expect(client.completeCalls[0].tools).toBeUndefined();
     });
 });

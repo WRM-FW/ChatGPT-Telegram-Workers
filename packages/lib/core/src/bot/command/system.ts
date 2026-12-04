@@ -288,6 +288,34 @@ export class ModelsCommandHandler implements CommandHandler {
     };
 }
 
+/**
+ * /search <问题>:强制联网搜索 —— 不依赖模型自觉调工具,代码先执行一次
+ * Tavily 搜索并把结果注入,再让模型写最终回答(见 agent 的 chatForcedSearch)。
+ * 注意:后台仍启用同名 /search 插件时插件会先拦截本命令(分发顺序所致),
+ * 需在管理后台禁用该插件后本命令才生效。
+ */
+export class SearchCommandHandler implements CommandHandler {
+    command = '/search';
+    scopes = ['all_private_chats', 'all_group_chats', 'all_chat_administrators'];
+    handle = async (message: Telegram.Message, subcommand: string, context: WorkerContext): Promise<Response> => {
+        const sender = MessageSender.fromMessage(context.SHARE_CONTEXT.botToken, message);
+        const query = subcommand.trim();
+        if (!query) {
+            // 空参数只回用法,不调模型、不调 Tavily
+            return sender.sendPlainText('用法：/search <你想查的问题>');
+        }
+        if (!ENV.TAVILY_API_KEY) {
+            return sender.sendPlainText('ERROR: 联网搜索未配置（缺少 TAVILY_API_KEY）');
+        }
+        const agent = loadChatLLM(ENV.CONFIG);
+        if (!agent?.chatForcedSearch) {
+            return sender.sendPlainText('ERROR: 当前聊天提供商不支持强制联网搜索');
+        }
+        const params: Message = { role: 'user', content: query };
+        return chatWithMessage(message, params, context, null, query);
+    };
+}
+
 export class EchoCommandHandler implements CommandHandler {
     command = '/echo';
     handle = (message: Telegram.Message, subcommand: string, context: WorkerContext): Promise<Response> => {

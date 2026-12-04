@@ -72,6 +72,8 @@ function stripImages(message: Message, placeholder: string): Message {
 /**
  * 加载历史、可选地交由 modifier 变换,再请求 agent,并按需写回历史。
  * 返回助手最终文本。
+ * forcedSearchQuery 非空且 agent 支持 chatForcedSearch 时走强制联网搜索路径
+ * (/search 命令),历史的加载/写回与普通对话一致(存用户问题 + 最终回答)。
  */
 export async function requestCompletionsFromLLM(
     message: Message | null,
@@ -80,6 +82,7 @@ export async function requestCompletionsFromLLM(
     agent: ChatAgent,
     modifier: HistoryModifier | null,
     onStream: StreamHandler | null,
+    forcedSearchQuery?: string | null,
 ): Promise<string> {
     if (!historyKey) {
         throw new Error('History key not found');
@@ -97,7 +100,11 @@ export async function requestCompletionsFromLLM(
         throw new Error('Message is empty');
     }
 
-    const text = await agent.chat([...history, message], onStream);
+    const messages = [...history, message];
+    const text =
+        forcedSearchQuery && agent.chatForcedSearch
+            ? await agent.chatForcedSearch(messages, onStream, forcedSearchQuery)
+            : await agent.chat(messages, onStream);
     if (!historyDisabled) {
         const stored = historyImagePlaceholder ? stripImages(message, historyImagePlaceholder) : message;
         const next: Message[] = [...history, stored, { role: 'assistant', content: text }];

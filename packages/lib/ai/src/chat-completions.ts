@@ -8,6 +8,7 @@ import type {
     Part,
     Protocol,
     SSEParseResult,
+    ToolCall,
     Usage,
 } from './types';
 import { contentToText, sumTokens } from './common';
@@ -98,6 +99,68 @@ export function buildChatCompletionsBody(options: CompletionOptions, stream: boo
     };
 }
 
+/**
+ * 工具名归一化:部分模型把 web_search 写成 websearch / Web_Search 等形态,
+ * 大小写与下划线差异统一映射回 web_search;其余名字原样保留(由上层按需忽略)。
+ */
+export function normalizeToolName(name: string): string {
+    const trimmed = name.trim();
+    return trimmed.toLowerCase().replace(/_/g, '') === 'websearch' ? 'web_search' : trimmed;
+}
+
+// ---- DeepSeek DSML 兜底解析 ----
+// 部分 DeepSeek 系模型(经聚合供应商)不走结构化 tool_calls,而是把原生 DSML
+// 工具调用标记当普通文本 content 输出,例如:
+//   <｜DSML｜calls><｜DSML｜invoke name="websearch">
+//     <｜DSML｜parameter name="query" string="true">…</｜DSML｜parameter>
+//   </｜DSML｜invoke></｜DSML｜calls>
+// 结构化 tool_calls 缺失时从文本里兜底提取;无论提取成功与否,DSML 标记
+// 都必须从 text 里清除,绝不外泄给用户。
+
+/** DSML 标记里的竖线可能是全角 ｜ 或半角 | */
+const DSML_PIPE = '[｜|]';
+const dsmlCallsBlockRe = new RegExp(
+    `<${DSML_PIPE}DSML${DSML_PIPE}calls>([\\s\\S]*?)<\\/${DSML_PIPE}DSML${DSML_PIPE}calls>`,
+    'g',
+);
+const dsmlInvokeRe = new RegExp(
+    `<${DSML_PIPE}DSML${DSML_PIPE}invoke\\s+name=["']([^"']*)["']>([\\s\\S]*?)<\\/${DSML_PIPE}DSML${DSML_PIPE}invoke>`,
+    'g',
+);
+const dsmlParameterRe = new RegExp(
+    `<${DSML_PIPE}DSML${DSML_PIPE}parameter\\s+name=["']([^"']*)["'][^>]*>([\\s\\S]*?)<\\/${DSML_PIPE}DSML${DSML_PIPE}parameter>`,
+    'g',
+);
+const dsmlMarkerRe = new RegExp(`<\\/?${DSML_PIPE}DSML${DSML_PIPE}`);
+
+/**
+ * 从文本中提取 DSML 工具调用并清除全部 DSML 标记。
+ * 完整 calls 块整体摘除;损坏/未闭合的 DSML(仍残留标记)从第一个残留标记处
+ * 截断——标记之后是机器语法与参数原文,不是给用户看的正文。
+ */
+export function parseDSMLToolCalls(content: string): { toolCalls: ToolCall[]; text: string } {
+    const toolCalls: ToolCall[] = [];
+    for (const block of content.matchAll(dsmlCallsBlockRe)) {
+        for (const invoke of block[1].matchAll(dsmlInvokeRe)) {
+            const name = normalizeToolName(invoke[1]);
+            if (!name) {
+                continue;
+            }
+            const args: Record<string, string> = {};
+            for (const param of invoke[2].matchAll(dsmlParameterRe)) {
+                args[param[1]] = param[2].trim();
+            }
+            toolCalls.push({ id: `call_dsml_${toolCalls.length}`, name, arguments: JSON.stringify(args) });
+        }
+    }
+    let text = content.replace(dsmlCallsBlockRe, '');
+    const markerIndex = text.search(dsmlMarkerRe);
+    if (markerIndex >= 0) {
+        text = text.slice(0, markerIndex);
+    }
+    return { toolCalls, text: text.trim() };
+}
+
 export function parseChatCompletionsResponse(data: any): CompletionResult {
     if (data?.error) {
         throw new Error(data.error.message || 'Unknown error');
@@ -107,20 +170,30 @@ export function parseChatCompletionsResponse(data: any): CompletionResult {
         throw new Error('Empty response from provider');
     }
     const rawToolCalls = choice.message?.tool_calls;
-    const toolCalls = Array.isArray(rawToolCalls)
+    let toolCalls: ToolCall[] = Array.isArray(rawToolCalls)
         ? rawToolCalls
               .filter((call: any) => call?.function?.name)
               .map((call: any, index: number) => ({
                   id: typeof call.id === 'string' && call.id ? call.id : `call_${index}`,
-                  name: call.function.name,
+                  name: normalizeToolName(call.function.name),
                   arguments: typeof call.function.arguments === 'string' ? call.function.arguments : '',
               }))
-        : undefined;
+        : [];
+    let text = contentToText(choice.message?.content);
+    // DSML 兜底:文本含 DSML 标记时一律清除;结构化 tool_calls 缺失时才从 DSML 提取,
+    // 两者都有时以结构化为准,避免重复调用。
+    if (dsmlMarkerRe.test(text)) {
+        const dsml = parseDSMLToolCalls(text);
+        text = dsml.text;
+        if (!toolCalls.length) {
+            toolCalls = dsml.toolCalls;
+        }
+    }
     return {
-        text: contentToText(choice.message?.content),
+        text,
         usage: toUsage(data?.usage),
         stopReason: choice?.finish_reason ?? null,
-        ...(toolCalls?.length ? { toolCalls } : {}),
+        ...(toolCalls.length ? { toolCalls } : {}),
     };
 }
 

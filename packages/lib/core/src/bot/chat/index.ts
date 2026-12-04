@@ -10,6 +10,7 @@ export async function chatWithMessage(
     params: Message | null,
     context: WorkerContext,
     modifier: HistoryModifier | null,
+    forcedSearchQuery?: string | null,
 ): Promise<Response> {
     const sender = MessageSender.fromMessage(context.SHARE_CONTEXT.botToken, message);
     try {
@@ -75,6 +76,7 @@ export async function chatWithMessage(
             agent,
             modifier,
             onStream,
+            forcedSearchQuery,
         );
         if (nextEnableTime !== null && nextEnableTime > Date.now()) {
             await new Promise(resolve => setTimeout(resolve, (nextEnableTime ?? 0) - Date.now()));

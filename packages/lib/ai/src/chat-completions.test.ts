@@ -195,6 +195,98 @@ describe('parseChatCompletionsResponse', () => {
         });
         expect(result.toolCalls).toBeUndefined();
     });
+
+    describe('DSML fallback (DeepSeek native tool-call markup in content)', () => {
+        const dsmlBlock = [
+            '<｜DSML｜calls>',
+            '<｜DSML｜invoke name="websearch">',
+            '<｜DSML｜parameter name="query" string="true">GPT-6.2 Sol OpenAI release</｜DSML｜parameter>',
+            '</｜DSML｜invoke>',
+            '<｜DSML｜invoke name="websearch">',
+            '<｜DSML｜parameter name="query" string="true">"GPT-6.2" Sol 模型 发布</｜DSML｜parameter>',
+            '</｜DSML｜invoke>',
+            '</｜DSML｜calls>',
+        ].join('\n');
+
+        const parseContent = (content: string) =>
+            parseChatCompletionsResponse({
+                choices: [{ message: { role: 'assistant', content }, finish_reason: 'stop' }],
+            });
+
+        it('extracts every invoke of a DSML calls block and strips the markup', () => {
+            const result = parseContent(dsmlBlock);
+            expect(result.text).toBe('');
+            expect(result.text).not.toContain('DSML');
+            expect(result.toolCalls).toHaveLength(2);
+            expect(result.toolCalls?.[0].name).toBe('web_search');
+            expect(JSON.parse(result.toolCalls?.[0].arguments ?? '{}')).toEqual({
+                query: 'GPT-6.2 Sol OpenAI release',
+            });
+            expect(result.toolCalls?.[1].name).toBe('web_search');
+            expect(JSON.parse(result.toolCalls?.[1].arguments ?? '{}')).toEqual({
+                query: '"GPT-6.2" Sol 模型 发布',
+            });
+            expect(result.toolCalls?.[0].id).not.toBe(result.toolCalls?.[1].id);
+        });
+
+        it('normalizes websearch name variants and keeps unknown tool names untouched', () => {
+            const result = parseContent(
+                [
+                    '<｜DSML｜calls>',
+                    '<｜DSML｜invoke name="Web_Search">',
+                    '<｜DSML｜parameter name="query" string="true">a</｜DSML｜parameter>',
+                    '</｜DSML｜invoke>',
+                    '<｜DSML｜invoke name="calculator">',
+                    '<｜DSML｜parameter name="expr" string="true">1+1</｜DSML｜parameter>',
+                    '</｜DSML｜invoke>',
+                    '</｜DSML｜calls>',
+                ].join('\n'),
+            );
+            expect(result.toolCalls?.map(call => call.name)).toEqual(['web_search', 'calculator']);
+        });
+
+        it('keeps surrounding prose when a DSML block is mixed into text', () => {
+            const result = parseContent(`我先帮你查一下。\n${dsmlBlock}`);
+            expect(result.text).toBe('我先帮你查一下。');
+            expect(result.text).not.toContain('DSML');
+            expect(result.toolCalls).toHaveLength(2);
+        });
+
+        it('never leaks damaged DSML markup or its parameters', () => {
+            const result = parseContent(
+                '好的，我来搜索。<｜DSML｜calls><｜DSML｜invoke name="websearch"><｜DSML｜parameter name="query" string="true">未闭合的参数',
+            );
+            expect(result.toolCalls).toBeUndefined();
+            expect(result.text).toBe('好的，我来搜索。');
+            expect(result.text).not.toContain('DSML');
+            expect(result.text).not.toContain('未闭合');
+        });
+
+        it('prefers structured tool_calls and still strips DSML from the text', () => {
+            const result = parseChatCompletionsResponse({
+                choices: [
+                    {
+                        message: {
+                            role: 'assistant',
+                            content: dsmlBlock,
+                            tool_calls: [
+                                {
+                                    id: 'call_9',
+                                    type: 'function',
+                                    function: { name: 'websearch', arguments: '{"query":"structured"}' },
+                                },
+                            ],
+                        },
+                        finish_reason: 'tool_calls',
+                    },
+                ],
+            });
+            expect(result.text).toBe('');
+            expect(result.toolCalls).toEqual([
+                { id: 'call_9', name: 'web_search', arguments: '{"query":"structured"}' },
+            ]);
+        });
+    });
 });
 
 describe('parseChatCompletionsSSE', () => {

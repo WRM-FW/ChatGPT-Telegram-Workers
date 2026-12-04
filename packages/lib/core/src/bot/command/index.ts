@@ -17,6 +17,7 @@ import {
     ModelsCommandHandler,
     NewCommandHandler,
     RedoCommandHandler,
+    SearchCommandHandler,
     StartCommandHandler,
     SystemCommandHandler,
     VersionCommandHandler,
@@ -66,6 +67,7 @@ const SYSTEM_COMMANDS: CommandHandler[] = [
     new VersionCommandHandler(),
     new SystemCommandHandler(),
     new ModelsCommandHandler(),
+    new SearchCommandHandler(),
     new HelpCommandHandler(),
     new SetEnvCommandHandler(),
     new SetEnvsCommandHandler(),
@@ -223,6 +225,11 @@ export async function handleCommandMessage(
             break;
         }
     }
+
+    // `/search@<任意名>` 兜底归一化:群聊中 GroupMention 通常已按 bot_command
+    // 实体剥掉 @后缀,但私聊或实体缺失时会残留;在此还原为 /search,
+    // 保证插件与系统命令都能按裸命令匹配。
+    text = text.replace(/^\/search@\S+(?=\s|$)/, '/search');
 
     if (ENV.CONFIG.settings.devMode) {
         // 插入调试命令(仅在请求内,避免污染全局注册表)

@@ -17,6 +17,9 @@ export const WEB_SEARCH_TOOL: ToolDefinition = {
     },
 };
 
+/** 同一轮对话里实际执行 Tavily 搜索的次数上限(模型一次发多个调用时封顶) */
+export const MAX_WEB_SEARCH_CALLS_PER_ROUND = 3;
+
 const TAVILY_SEARCH_URL = 'https://api.tavily.com/search';
 /** 每条结果 content 截断长度(字符) */
 const RESULT_CONTENT_LIMIT = 400;
