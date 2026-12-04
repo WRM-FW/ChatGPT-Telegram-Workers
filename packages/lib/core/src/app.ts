@@ -2,7 +2,17 @@ import type * as Telegram from 'telegram-bot-api-types';
 import { ENV } from '@chatgpt-telegram-workers/config';
 import { PAGE_HTML } from '@chatgpt-telegram-workers/web';
 import { createAdminMethods, requireAuth } from './admin';
-import { commandsBindScope, commandsDocument, configureTelegram, createTelegramBotAPI, formatError, handleUpdate } from './bot';
+import {
+    beginSubrequestBudget,
+    commandsBindScope,
+    commandsDocument,
+    configureTelegram,
+    createTelegramBotAPI,
+    endSubrequestBudget,
+    formatError,
+    handleUpdate,
+    resumeDeliveryContinuation,
+} from './bot';
 import { createRpcHandler, type RpcMethods } from './rpc';
 
 const DOCS_URL = 'https://github.com/TBXark/ChatGPT-Telegram-Workers/tree/master/doc';
@@ -28,7 +38,30 @@ export interface AppOptions {
 /** fetch 兼容的应用对象:可直接作为 Workers 默认导出,也可交给 node-server 的 serve。 */
 export interface App {
     fetch(request: Request, env?: unknown, ctx?: ExecutionContextLike): Promise<Response>;
+    /** Cloudflare Queues consumer 入口(与 fetch 并列);无队列的宿主不会被调用 */
+    queue(batch: QueueBatchLike, env?: unknown): Promise<void>;
 }
+
+/**
+ * 队列消息的结构子集:core 只需要 body 与 ack/retry,理由同
+ * ExecutionContextLike——用结构类型保证 core 不依赖平台类型、
+ * 在任何宿主上可编译可测。
+ */
+export interface QueueMessageLike {
+    body: unknown;
+    ack(): void;
+    retry(): void;
+}
+
+export interface QueueBatchLike {
+    queue: string;
+    messages: QueueMessageLike[];
+}
+
+/** 更新队列里的消息体:原始 update 一条,或投递续跑一条(按 id 去 KV 取状态) */
+export type UpdateQueueMessageBody =
+    | { kind: 'update'; token: string; update: Telegram.Update }
+    | { kind: 'delivery-continuation'; id: string };
 
 /**
  * Cloudflare Workers ExecutionContext 的结构子集:core 只需要 waitUntil
@@ -143,6 +176,23 @@ async function telegramWebhook(request: Request, token: string, ctx?: ExecutionC
             }
         }
         const body = (await request.json()) as Telegram.Update;
+        // 队列绑定在场时只入队、立即回 200:真正的处理在 queue consumer
+        // 里跑(单 invocation 墙钟 15 分钟),彻底绕开 waitUntil 响应后
+        // 30 秒的存活上限——长回答已多次死在该上限上(2026-12-04 五起
+        // 实测)。入队本身走内部服务额度,不占外部 subrequest。入队失败
+        // (队列异常)时回退下面的 waitUntil/同步路径,不丢消息。
+        const queue = ENV.UPDATES_QUEUE;
+        if (queue) {
+            try {
+                const queued: UpdateQueueMessageBody = { kind: 'update', token, update: body };
+                await queue.send(queued);
+                return new Response('OK', { status: 200 });
+            } catch (e) {
+                console.error(
+                    `[webhook] enqueue update failed, falling back to inline handling: ${formatError(e)}`,
+                );
+            }
+        }
         if (ctx) {
             // 先回 200、处理放后台:Telegram 对 webhook 响应有等待上限,
             // 此前处理完才回 200,长回答(流式+搜索+投递重试)超过约
@@ -186,6 +236,46 @@ async function telegramSafeHook(request: Request, token: string, ctx?: Execution
         console.error(e);
         return new Response(errorToString(e), { status: 200 });
     }
+}
+
+/**
+ * 处理一条队列消息,返回是否需要队列重投:
+ * - update:在新启用的 subrequest 预算内走与 webhook 完全相同的
+ *   handleUpdate 处理链(命令/聊天/去重/熔断全部复用)。handleUpdate 把
+ *   中间件异常收敛为 500 响应——视为本跳处理失败、交队列按 max_retries
+ *   重投;去重标记只在处理成功后落(见 handler 的 onMessageHandled),
+ *   重投不会被旧标记吞掉。真正抛出的异常同样重投。
+ * - delivery-continuation:按 KV 游标续投递;状态已不存在(已完成清理)
+ *   时静默 ack,保持幂等。
+ * - 未知消息体:记日志后 ack 丢弃,避免毒消息无限重投。
+ */
+async function handleQueueMessage(body: unknown): Promise<boolean> {
+    const message = body as UpdateQueueMessageBody | null;
+    if (message?.kind === 'update') {
+        beginSubrequestBudget();
+        try {
+            const resp = await handleUpdate(message.token, message.update);
+            if (resp && resp.status >= 400) {
+                const detail = await resp.text().catch(() => '');
+                console.error(`[queue] update handling failed with status ${resp.status}: ${detail}`);
+                return resp.status >= 500;
+            }
+            return false;
+        } finally {
+            endSubrequestBudget();
+        }
+    }
+    if (message?.kind === 'delivery-continuation') {
+        beginSubrequestBudget();
+        try {
+            await resumeDeliveryContinuation(message.id);
+            return false;
+        } finally {
+            endSubrequestBudget();
+        }
+    }
+    console.error(`[queue] unknown message body, dropping: ${JSON.stringify(body)?.slice(0, 200)}`);
+    return false;
 }
 
 /** 首页数据:由前端 home/main.ts 通过 pages.info 拉取渲染。 */
@@ -272,6 +362,26 @@ export function createApp(options: AppOptions = {}): App {
             }
 
             return new Response('Not Found', { status: 404 });
+        },
+
+        async queue(batch: QueueBatchLike, env?: unknown): Promise<void> {
+            await setup(env);
+            // 配置为 max_batch_size = 1,逐条处理即可;逐条 ack/retry,
+            // 单条失败不连累同批其他消息
+            for (const message of batch.messages) {
+                let needRetry = false;
+                try {
+                    needRetry = await handleQueueMessage(message.body);
+                } catch (e) {
+                    console.error(`[queue] message handling threw, scheduling retry: ${formatError(e)}`);
+                    needRetry = true;
+                }
+                if (needRetry) {
+                    message.retry();
+                } else {
+                    message.ack();
+                }
+            }
         },
     };
 }

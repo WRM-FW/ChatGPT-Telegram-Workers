@@ -64,12 +64,43 @@ describe('consumeTextStream inactivity watchdog', () => {
     });
 });
 
+describe('consumeTextStream update step throttling', () => {
+    it('emits display updates roughly every STREAM_UPDATE_STEP chars, not per small chunk', async () => {
+        // 4000 字分 100 次小块到达:旧步长(30 字)会推送 130+ 次编辑,
+        // 新步长下只应在每约 300 字处推送一次(约 13 次)
+        async function* long(): AsyncGenerator<string> {
+            for (let i = 0; i < 100; i++) {
+                yield 'x'.repeat(40);
+            }
+        }
+        const emitted: string[] = [];
+        const text = await consumeTextStream(
+            long(),
+            async payload => {
+                emitted.push(payload);
+            },
+            0,
+            { inactivityTimeoutMs: 50 },
+        );
+        expect(text).toBe('x'.repeat(4000));
+        expect(emitted.length).toBeGreaterThanOrEqual(12);
+        expect(emitted.length).toBeLessThanOrEqual(14);
+        // 每次推送的都是当时累计全文 + 省略号后缀;40 字一块时触发点落在
+        // 320 的倍数处,末次推送是 3840 字处,尾部 160 字未及步长不再推送
+        expect(emitted.at(-1)).toBe(`${'x'.repeat(3840)}\n...`);
+        for (const payload of emitted) {
+            expect(payload.endsWith('\n...')).toBe(true);
+        }
+    });
+});
+
 describe('consumeTextStream onStream callback watchdog', () => {
     it('skips a display update whose callback hangs and still delivers the full text', async () => {
+        // 每段 350 字:越过 300 字的编辑步长,三段各触发一次展示推送
         async function* normal(): AsyncGenerator<string> {
-            yield '第一段内容'.repeat(10);
-            yield '第二段内容'.repeat(10);
-            yield '第三段内容'.repeat(10);
+            yield '第一段内容'.repeat(70);
+            yield '第二段内容'.repeat(70);
+            yield '第三段内容'.repeat(70);
         }
         // 回调永远不 settle(Telegram 编辑请求挂死时的等价形态)
         const onStream = vi.fn((_text: string) => new Promise<void>(() => {}));
@@ -82,7 +113,7 @@ describe('consumeTextStream onStream callback watchdog', () => {
                 onInactivityTimeout,
             });
             // 全文完整返回:展示层挂死没有中止生成,也没有按流停滞误报
-            expect(text).toBe(`${'第一段内容'.repeat(10)}${'第二段内容'.repeat(10)}${'第三段内容'.repeat(10)}`);
+            expect(text).toBe(`${'第一段内容'.repeat(70)}${'第二段内容'.repeat(70)}${'第三段内容'.repeat(70)}`);
             expect(onInactivityTimeout).not.toHaveBeenCalled();
             // 每次展示都被尝试过(挂死的是回调,不是消费循环)
             expect(onStream.mock.calls.length).toBeGreaterThanOrEqual(2);
@@ -95,9 +126,10 @@ describe('consumeTextStream onStream callback watchdog', () => {
     });
 
     it('recovers within the same round when only the first callback hangs', async () => {
+        // 每段 350 字:越过 300 字的编辑步长,两段各触发一次展示推送
         async function* normal(): AsyncGenerator<string> {
-            yield '第一段内容'.repeat(10);
-            yield '第二段内容'.repeat(10);
+            yield '第一段内容'.repeat(70);
+            yield '第二段内容'.repeat(70);
         }
         const delivered: string[] = [];
         let calls = 0;
@@ -112,7 +144,7 @@ describe('consumeTextStream onStream callback watchdog', () => {
         const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
         try {
             const text = await consumeTextStream(normal(), onStream, 0, { inactivityTimeoutMs: 50 });
-            expect(text).toBe(`${'第一段内容'.repeat(10)}${'第二段内容'.repeat(10)}`);
+            expect(text).toBe(`${'第一段内容'.repeat(70)}${'第二段内容'.repeat(70)}`);
             // 第一次编辑被跳过后,后续编辑照常送达,展示没有整轮报废
             expect(delivered.length).toBeGreaterThanOrEqual(1);
             expect(delivered.at(-1)).toContain('第二段内容');

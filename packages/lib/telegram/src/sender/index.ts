@@ -57,6 +57,11 @@ async function isNotModifiedError(resp: Response): Promise<boolean> {
     }
 }
 
+/** 该响应是否为「内容未变化」的 400(编辑目标已是最新文本,应视为已送达);供预算投递等外部循环判断单段是否落上 */
+export async function isNotModifiedDelivery(resp: Response): Promise<boolean> {
+    return isNotModifiedError(resp);
+}
+
 /** 单个片段失败后的最大重试次数(不含首次发送) */
 const CHUNK_MAX_RETRIES = 2;
 

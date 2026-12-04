@@ -34,6 +34,21 @@
     // build variable; CLI deploys replace it with a real id here.
     "kv_namespaces": [{ "binding": "DATABASE", "id": "local" }],
 
+    // Telegram update queue: the webhook only enqueues the raw update and
+    // returns 200 immediately; the real handling (LLM generation + Telegram
+    // delivery) runs in this queue's consumer, whose invocations get a
+    // 15-minute wall clock instead of the 30-second waitUntil lifetime that
+    // kept killing long answers. Declared here for the same reason as the
+    // bindings above: deploys reconcile from this file. max_batch_size 1
+    // keeps one update per consumer invocation so the per-invocation
+    // subrequest budget accounting stays exact; max_retries 3 re-delivers
+    // updates whose handling failed (dedup marks only land after success,
+    // so retries are not swallowed).
+    "queues": {
+        "producers": [{ "binding": "TG_UPDATES_QUEUE", "queue": "tg-updates" }],
+        "consumers": [{ "queue": "tg-updates", "max_batch_size": 1, "max_retries": 3 }],
+    },
+
     // Workers Observability (per-invocation logs in the dashboard). Declared here
     // for the same reason as the AI binding above: deploys reconcile settings
     // from this file, so enabling logs only in the dashboard is silently

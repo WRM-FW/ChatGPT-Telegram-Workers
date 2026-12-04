@@ -1,4 +1,5 @@
 import type * as Telegram from 'telegram-bot-api-types';
+import { countSubrequest } from '../budget';
 import { DEFAULT_API_DOMAIN, getTelegramConfig } from '../transport';
 
 /**
@@ -65,6 +66,9 @@ class APIClientBase {
     }
 
     request<T>(method: Telegram.BotMethod, params: T): Promise<Response> {
+        // 全部 Bot API 调用收敛于此:在此记一次外部 subrequest(计数口径
+        // 与预算语义见 budget.ts)。requestJSON 经 request 转发,不会重复计。
+        countSubrequest();
         for (const key in params) {
             if (params[key] instanceof File || params[key] instanceof Blob) {
                 return this.formDataRequest(method, params);

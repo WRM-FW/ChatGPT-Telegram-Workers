@@ -42,3 +42,13 @@ export interface KVNamespaceBinding {
 export interface APIGuardBinding {
     fetch: (request: Request) => Promise<Response>;
 }
+
+/**
+ * Cloudflare Queues 生产者绑定:只声明用到的 `send`。
+ * 消息体为可 JSON 序列化的对象(队列上限 128 KB),运行时由平台投递给
+ * 同一 Worker 的 queue consumer。Node 等无队列的宿主不注入此绑定,
+ * 调用方据其缺失回退同步处理。
+ */
+export interface QueueBinding {
+    send: (message: unknown) => Promise<void>;
+}

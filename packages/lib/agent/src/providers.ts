@@ -1,6 +1,6 @@
 import type { ClientConfig, CompletionOptions, LLMClient, Message, ToolCall } from '@chatgpt-telegram-workers/ai';
 import type { AppSettings, ChatProviderConfig, ImageProviderConfig } from '@chatgpt-telegram-workers/config';
-import type { ChatAgent, ImageAgent, StreamHandler } from './types';
+import type { ChatAgent, GenerationRoundGuard, ImageAgent, StreamHandler } from './types';
 import {
     createClient,
     createImageClient,
@@ -172,6 +172,7 @@ async function produceAnswer(
     tavilyApiKey: string,
     allowFollowUp = true,
     allowContinuation = true,
+    guard?: GenerationRoundGuard,
 ): Promise<ProducedAnswer> {
     let text: string;
     let calls: ToolCall[];
@@ -206,6 +207,13 @@ async function produceAnswer(
     }
     const searchCalls = calls.filter(call => call.name === WEB_SEARCH_TOOL_NAME);
     if (allowFollowUp && searchCalls.length) {
+        // 预算检查点:追加搜索轮要再花数次 fetch(搜索 + 补全),宿主预算
+        // 已紧时跳过这一轮,用本轮已生成文本收尾(finalizeAnswer 只会为
+        // 已真正执行的搜索附信息源,未执行的调用不留痕)
+        if (guard && !guard()) {
+            console.error('[agent] generation round skipped: subrequest budget guard declined a follow-up round');
+            return { text, stopReason };
+        }
         const contents = await executeSearchCalls(session, searchCalls, tavilyApiKey, options.signal);
         const followMessages: Message[] = [
             { role: 'assistant', content: text, toolCalls: searchCalls },
@@ -225,6 +233,7 @@ async function produceAnswer(
                 tavilyApiKey,
                 false,
                 allowContinuation,
+                guard,
             );
         } catch (e) {
             // 追加轮抛错(如非流式 complete 失败)时不连累已生成的内容:
@@ -238,6 +247,12 @@ async function produceAnswer(
         // 被长度截断或流停滞中止:都按「没写完」处理——先续写一轮,续写轮
         // 同样带看门狗;续写失败/仍被切断则附注记,绝不静默交付半截回答
         const cutNote = stalled && !lengthCut ? ANSWER_STALLED_NOTE : ANSWER_TRUNCATED_NOTE;
+        // 预算检查点:续写轮同样要再花一次补全 fetch,宿主预算已紧时不再
+        // 开轮,直接附注记收尾(与续写后仍被截断的语义一致)
+        if (allowContinuation && guard && !guard()) {
+            console.error('[agent] generation round skipped: subrequest budget guard declined a continuation round');
+            return { text: text + cutNote, stopReason };
+        }
         if (allowContinuation) {
             const joinedStream: StreamHandler | null = onStream
                 ? async partial => {
@@ -261,6 +276,7 @@ async function produceAnswer(
                     tavilyApiKey,
                     false,
                     false,
+                    guard,
                 );
                 return { text: text + cont.text.replace(/^\s+/, ''), stopReason: cont.stopReason };
             } catch (e) {
@@ -289,6 +305,7 @@ export async function chatWithWebSearchTool(
     onStream: StreamHandler | null,
     settings: AppSettings,
     tavilyApiKey: string,
+    guard?: GenerationRoundGuard,
 ): Promise<string> {
     const session = createSearchSession();
     const first = await client.complete({ ...options, tools: [WEB_SEARCH_TOOL] });
@@ -297,7 +314,7 @@ export async function chatWithWebSearchTool(
         // 模型没调工具:非流式首轮结果即最终回答;流式场景改走原流式请求
         // (流式回答仍经 produceAnswer 做 DSML 提取/清除与追加搜索)
         if (onStream) {
-            const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+            const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey, true, true, guard);
             return finalizeAnswer(text, session);
         }
         if (isLengthStopReason(first.stopReason)) {
@@ -334,7 +351,7 @@ export async function chatWithWebSearchTool(
     if (session.executed > 0 && session.failed === session.executed) {
         // 实际执行的搜索全部失败:降级为普通回答(收尾时 finalizeAnswer 附失败注记;
         // 若降级回答里又检出 DSML 调用并搜成功,则改为附信息源清单)
-        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey, true, true, guard);
         return finalizeAnswer(text, session);
     }
     const toolMessages: Message[] = [
@@ -352,6 +369,9 @@ export async function chatWithWebSearchTool(
         settings,
         session,
         tavilyApiKey,
+        true,
+        true,
+        guard,
     );
     return finalizeAnswer(text, session);
 }
@@ -376,6 +396,7 @@ export async function chatWithForcedWebSearch(
     settings: AppSettings,
     tavilyApiKey: string,
     query: string,
+    guard?: GenerationRoundGuard,
 ): Promise<string> {
     const session = createSearchSession();
     session.executed++;
@@ -386,7 +407,7 @@ export async function chatWithForcedWebSearch(
         session.sources.push(...searched.sources);
     } catch {
         session.failed++;
-        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey);
+        const { text } = await produceAnswer(client, options, onStream, settings, session, tavilyApiKey, true, true, guard);
         return finalizeAnswer(text, session);
     }
     const call: ToolCall = {
@@ -405,6 +426,9 @@ export async function chatWithForcedWebSearch(
         settings,
         session,
         tavilyApiKey,
+        true,
+        true,
+        guard,
     );
     return finalizeAnswer(text, session);
 }
@@ -467,12 +491,12 @@ export function createChatAgent(
         label: provider.label || findChatProtocol(protocol)?.label || protocol,
         model: provider.model || provider.models[0] || '',
         modelList: async () => provider.models,
-        chat: async (messages, onStream) => {
+        chat: async (messages, onStream, guard) => {
             const { signal, clear } = chatAbortSignal(settings);
             const options = makeOptions(messages, signal);
             try {
                 if (tavilyApiKey) {
-                    return await chatWithWebSearchTool(client, options, onStream, settings, tavilyApiKey);
+                    return await chatWithWebSearchTool(client, options, onStream, settings, tavilyApiKey, guard);
                 }
                 if (onStream) {
                     // 无工具路径不做续写,但长度截断/流停滞至少要标注,不静默交付半截回答
@@ -510,6 +534,7 @@ export function createChatAgent(
                       messages: Message[],
                       onStream: StreamHandler | null,
                       query: string,
+                      guard?: GenerationRoundGuard,
                   ): Promise<string> => {
                       const { signal, clear } = chatAbortSignal(settings);
                       try {
@@ -520,6 +545,7 @@ export function createChatAgent(
                               settings,
                               tavilyApiKey,
                               query,
+                              guard,
                           );
                       } finally {
                           clear();

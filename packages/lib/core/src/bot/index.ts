@@ -7,10 +7,12 @@ export { handleUpdate } from './handler';
 export type { MessageHandler, UpdateHandler } from './handler/types';
 // 透出传输框架中对宿主管用的符号(telegram 包本身零 workspace 依赖)
 export {
+    beginSubrequestBudget,
     configureTelegram,
     createTelegramBotAPI,
     DEFAULT_API_DOMAIN,
     DEFAULT_PARSE_MODE,
+    endSubrequestBudget,
     formatError,
     getTelegramConfig,
     MessageSender,

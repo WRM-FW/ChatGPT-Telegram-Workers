@@ -1,5 +1,5 @@
 import type { I18n } from '@chatgpt-telegram-workers/i18n';
-import type { APIGuardBinding, KVNamespaceBinding, WorkersAIBinding } from './binding';
+import type { APIGuardBinding, KVNamespaceBinding, QueueBinding, WorkersAIBinding } from './binding';
 import type { AppConfig } from './types';
 import { loadI18n } from '@chatgpt-telegram-workers/i18n';
 import { cloneDefaultConfig } from './defaults';
@@ -32,6 +32,13 @@ class Environment {
     AI_BINDING: WorkersAIBinding | null = null;
     API_GUARD: APIGuardBinding | null = null;
     DATABASE: KVNamespaceBinding = null as any;
+    /**
+     * Telegram 更新队列(Cloudflare Queues 生产者绑定 TG_UPDATES_QUEUE)。
+     * 注入后 webhook 只入队、立即回 200,真正的消息处理在 queue consumer
+     * 里跑(单 invocation 墙钟 15 分钟),绕开 waitUntil 响应后 30 秒上限;
+     * 未注入(本地/测试/Node)时为 null,webhook 回退 waitUntil/同步处理。
+     */
+    UPDATES_QUEUE: QueueBinding | null = null;
 
     // -- 运行时 --
     I18N: I18n = loadI18n();
@@ -57,6 +64,9 @@ class Environment {
         }
         if (source.API_GUARD) {
             this.API_GUARD = source.API_GUARD;
+        }
+        if (source.TG_UPDATES_QUEUE) {
+            this.UPDATES_QUEUE = source.TG_UPDATES_QUEUE;
         }
         if (source.TELEGRAM_TOKEN) {
             this.TELEGRAM_TOKEN = `${source.TELEGRAM_TOKEN}`.trim();

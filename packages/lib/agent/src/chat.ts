@@ -1,6 +1,6 @@
 import type { Message } from '@chatgpt-telegram-workers/ai';
 import type { AppConfig } from '@chatgpt-telegram-workers/config';
-import type { ChatAgent, HistoryModifier, StreamHandler } from './types';
+import type { ChatAgent, GenerationRoundGuard, HistoryModifier, StreamHandler } from './types';
 import { ENV } from '@chatgpt-telegram-workers/config';
 
 function textOf(message: Message): string {
@@ -83,6 +83,7 @@ export async function requestCompletionsFromLLM(
     modifier: HistoryModifier | null,
     onStream: StreamHandler | null,
     forcedSearchQuery?: string | null,
+    guard?: GenerationRoundGuard,
 ): Promise<string> {
     if (!historyKey) {
         throw new Error('History key not found');
@@ -103,8 +104,8 @@ export async function requestCompletionsFromLLM(
     const messages = [...history, message];
     const text =
         forcedSearchQuery && agent.chatForcedSearch
-            ? await agent.chatForcedSearch(messages, onStream, forcedSearchQuery)
-            : await agent.chat(messages, onStream);
+            ? await agent.chatForcedSearch(messages, onStream, forcedSearchQuery, guard)
+            : await agent.chat(messages, onStream, guard);
     if (!historyDisabled) {
         const stored = historyImagePlaceholder ? stripImages(message, historyImagePlaceholder) : message;
         const next: Message[] = [...history, stored, { role: 'assistant', content: text }];

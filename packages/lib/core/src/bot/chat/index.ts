@@ -7,10 +7,20 @@ import {
     createTelegramBotAPI,
     formatError,
     isNetworkDeliveryFailure,
+    isSubrequestBudgetActive,
     MessageSender,
     splitMessageText,
+    subrequestBudgetReached,
     TELEGRAM_MESSAGE_LIMIT,
 } from '@chatgpt-telegram-workers/telegram';
+import {
+    deliverTextWithBudget,
+    enqueueDeliveryContinuation,
+    newDeliveryContinuationId,
+    saveDeliveryContinuation,
+} from './delivery-continuation';
+
+export * from './delivery-continuation';
 
 /** 从失败响应里取 Telegram 建议的重试等待(毫秒):优先 Retry-After 头,其次 429 响应体 parameters.retry_after */
 async function retryDelayMs(resp: Response): Promise<number> {
@@ -153,15 +163,23 @@ export async function chatWithMessage(
          * 回调都重跑一遍投递级联。
          */
         const tryCommitSegment = async (raw: string): Promise<void> => {
+            // subrequest 预算已满:定稿也是一次 Telegram 调用,硬闯必然失败,
+            // 留着未定稿文本给最终投递的预算路径转续跑,不在这里烧重试
+            if (subrequestBudgetReached()) {
+                return;
+            }
             const uncommitted = raw.slice(committedLength);
             if (!uncommitted) {
                 return;
             }
-            // 片段必须装得进一条消息:超限时按既有分段逻辑在边界处取第一段
-            // (splitMessageText 的首段是原文的精确前缀,定稿账目仍按原文对齐)
+            // 片段长度封顶在定稿阈值:展示回调的节律(流式步长)比阈值粗时,
+            // 一次回调可能带来远超阈值的新文本,若整段定稿,片段长度就随
+            // 回调节律漂移;封顶后每段恒为阈值量(在边界处切分),剩余文本
+            // 留给后续回调继续定稿或最终投递。阈值(1200)远小于单条上限
+            // (4096),splitMessageText 的首段即原文精确前缀,账目按原文对齐。
             const segment =
-                uncommitted.length > TELEGRAM_MESSAGE_LIMIT
-                    ? splitMessageText(uncommitted, TELEGRAM_MESSAGE_LIMIT)[0]
+                uncommitted.length > STREAM_COMMIT_CHARS
+                    ? splitMessageText(uncommitted, STREAM_COMMIT_CHARS)[0]
                     : uncommitted;
             if (!segment) {
                 return;
@@ -230,6 +248,14 @@ export async function chatWithMessage(
                             '[chat] streamed text diverged from committed segments, disabling progressive commit for this message',
                         );
                     }
+                }
+                // subrequest 预算用满:后续编辑/定稿必然被平台拒绝,按熔断
+                // 语义停发(只记一次),生成照常继续,剩余投递由最终阶段转续跑
+                if (!streamEditBroken && subrequestBudgetReached()) {
+                    streamEditBroken = true;
+                    console.error(
+                        '[chat] subrequest budget reached, disabling remaining stream edits for this message; delivery will continue in a continuation hop',
+                    );
                 }
                 if (streamEditBroken) {
                     return;
@@ -324,6 +350,10 @@ export async function chatWithMessage(
             modifier,
             onStream,
             forcedSearchQuery,
+            // 生成轮次检查点:预算已满时 agent 不再开启追加搜索/续写轮,
+            // 用已生成文本收尾——新轮次的 fetch 只会挤占投递额度,甚至让
+            // 整轮撞限后连已生成内容都投不出去。预算未启用时恒放行。
+            () => !subrequestBudgetReached(),
         );
         if (nextEnableTime !== null && nextEnableTime > Date.now()) {
             await new Promise(resolve => setTimeout(resolve, (nextEnableTime ?? 0) - Date.now()));
@@ -355,6 +385,35 @@ export async function chatWithMessage(
                     console.error(`[chat] failed to delete the leftover placeholder message: ${formatError(e)}`);
                 }
             }
+            return new Response('ok', { status: 200 });
+        }
+        if (isSubrequestBudgetActive()) {
+            // 队列 consumer 跳内:最终投递也受 subrequest 预算守门。预算内
+            // 投完即结束;未投完则把剩余全文与游标存 KV、发续跑消息接力,
+            // 本跳到此正常收尾(消息本身已处理完成,去重标记照常落——
+            // 续跑只负责投递,不需要、也不会重新生成答案)。
+            const outcome = await deliverTextWithBudget(sender, tail, { firstChunkRich: true });
+            if (outcome.done) {
+                return new Response('ok', { status: 200 });
+            }
+            const id = newDeliveryContinuationId();
+            await saveDeliveryContinuation({
+                version: 1,
+                id,
+                token: context.SHARE_CONTEXT.botToken,
+                chatId: message.chat.id,
+                chatType: message.chat.type,
+                replyToMessageId: sender.context.reply_to_message_id ?? null,
+                editMessageId: outcome.editMessageId,
+                firstChunkRich: outcome.firstChunkRich,
+                remainingText: outcome.remainingText,
+                hops: 0,
+                createdAt: Date.now(),
+            });
+            const enqueued = await enqueueDeliveryContinuation(id);
+            console.error(
+                `[chat] final delivery deferred to continuation ${id} (${outcome.remainingText.length} chars remaining, enqueued: ${enqueued})`,
+            );
             return new Response('ok', { status: 200 });
         }
         return sendFinalAnswer(sender, tail);

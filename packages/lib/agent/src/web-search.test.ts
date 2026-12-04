@@ -399,7 +399,8 @@ describe('DSML follow-up searches in no-tools rounds', () => {
                 streamCount++;
                 if (streamCount === 1) {
                     // 第一轮流式最终回答:正文 + 变体二 DSML 追加搜索(分片到达)
-                    yield '我再帮你确认一下上海的天气情况，稍等一下。';
+                    // 正文需越过 300 字的流式编辑步长,中途展示才会真正推送一次
+                    yield '我再帮你确认一下上海的天气情况，稍等一下。' + '正在多方核对中。'.repeat(50);
                     yield '< | | DSML | | calls>\n< | | DSML | | invoke name="web_search">\n';
                     yield '< | | DSML | | parameter name="query" string="true">上海天气</ | | DSML | | parameter>\n</ | | DSML | | invoke>\n</ | | DSML | | calls>';
                 } else {
@@ -643,9 +644,9 @@ describe('length truncation continuation', () => {
             ),
         );
         let streamCount = 0;
-        // consumeTextStream 每累计 30 字符才推送一次,测试文本需足够长才会触发流式展示
-        const part1 = '半截回答'.repeat(10);
-        const part2 = '续写部分'.repeat(10);
+        // consumeTextStream 每累计 300 字符才推送一次,测试文本需足够长才会触发流式展示
+        const part1 = '半截回答'.repeat(100);
+        const part2 = '续写部分'.repeat(100);
         const client = fakeClient({
             complete: async () => toolCallResult,
             stream: (options: CompletionOptions) => {

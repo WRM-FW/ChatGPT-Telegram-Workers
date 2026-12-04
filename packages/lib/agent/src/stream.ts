@@ -1,7 +1,14 @@
 import type { StreamHandler } from './types';
 
-/** 每累计这么多字符推送一次,避免过于频繁的 Telegram 编辑 */
-const UPDATE_STEP = 30;
+/**
+ * 流式展示回调的触发步长:累计文本每新增这么多字才推送一次编辑。
+ * 此前是 30 字——每次编辑都是一次 Telegram API 调用、计一次外部
+ * subrequest,而免费版单 invocation 上限只有 50 次,4000 字答案光编辑
+ * 就 130+ 次,处理在生成中途就撞爆上限(2026-12-04 15:31 实测)。
+ * 300 字下常规 4000 字答案的编辑约 13 次,给投递与生成留足预算;
+ * 展示粒度变粗但仍是打字机效果,最终全文由定稿投递保证完整。
+ */
+export const STREAM_UPDATE_STEP = 300;
 
 /**
  * 流式消费的无活动超时(毫秒):上游 SSE 在这段时间内没有任何新 chunk
@@ -105,7 +112,7 @@ export async function consumeTextStream(
             }
             text += result.value;
             const now = Date.now();
-            if (text.length - emitted < UPDATE_STEP || now - lastEmitAt < minIntervalMs) {
+            if (text.length - emitted < STREAM_UPDATE_STEP || now - lastEmitAt < minIntervalMs) {
                 continue;
             }
             emitted = text.length;
