@@ -3,6 +3,13 @@ ChatGPT-Telegram-Workers
 </h1>
 
 <p align="center">
+  <img src="https://img.shields.io/badge/Telegram-机器人-26A5E4?logo=telegram&logoColor=white" alt="Telegram Bot">
+  <img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workers">
+  <img src="https://img.shields.io/badge/AI-多模型服务商-6E56CF" alt="Multi-Provider AI">
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT">
+</p>
+
+<p align="center">
     <br> <a href="README.md">English</a> | 中文
 </p>
 <p align="center">
